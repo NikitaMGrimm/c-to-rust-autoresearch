@@ -12,9 +12,10 @@ use std::process::ExitCode;
 use bench::Rng;
 use eval::Input;
 
-const USAGE: &str = "usage: fuzz PRIVATE_DIR\n\
+const USAGE: &str = "usage: fuzz PRIVATE_DIR [SET]\n\
      Writes NAME.fuzz.json next to every program in bench/dev and in the\n\
-     validation, held-out and transfer sets of PRIVATE_DIR. Run it after intake\n\
+     validation, held-out, transfer and validation-codenet sets of PRIVATE_DIR,\n\
+     or in SET alone, which leaves the sealed sets closed. Run it after intake\n\
      and codenet, which remove them.";
 /// Fuzzed inputs kept per program at most.
 const KEEP: usize = 10;
@@ -54,11 +55,15 @@ const CHARACTERS: [char; 8] = ['a', 'Z', ' ', '-', '0', '.', ',', 'x'];
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let [private] = args.as_slice() else {
-        eprintln!("{USAGE}");
-        return ExitCode::from(2);
+    let (private, only) = match args.as_slice() {
+        [private] => (private, None),
+        [private, set] if !set.starts_with('-') => (private, Some(set.as_str())),
+        _ => {
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
     };
-    match generate(Path::new(private)) {
+    match generate(Path::new(private), only) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err}");
@@ -67,11 +72,20 @@ fn main() -> ExitCode {
     }
 }
 
-fn generate(private: &Path) -> Result<(), String> {
+/// Fuzzes every set, or `only` one of them.
+fn generate(private: &Path, only: Option<&str>) -> Result<(), String> {
     let scratch = eval::Scratch::new("fuzz")?;
     let mut sets = bench::sets(private).to_vec();
-    if private.join("transfer").is_dir() {
-        sets.push(("transfer", private.join("transfer")));
+    for set in bench::CODENET_SETS {
+        if private.join(set).is_dir() {
+            sets.push((set, private.join(set)));
+        }
+    }
+    if let Some(only) = only {
+        sets.retain(|(set, _)| *set == only);
+        if sets.is_empty() {
+            return Err(format!("{} has no set {only}", private.display()));
+        }
     }
     sets.iter().try_for_each(|(set, dir)| {
         let programs = eval::c_programs(dir)?;
@@ -396,5 +410,34 @@ mod tests {
         let (kept, _) = fuzz_modulo("int n = atoi(argv[1]);");
         assert!(!kept.is_empty());
         assert!(kept.iter().all(bench::numbers_fit_int), "{kept:?}");
+    }
+
+    #[test]
+    fn one_set_is_fuzzed_without_the_others() {
+        let scratch = eval::Scratch::new("fuzz-one-set").unwrap();
+        let private = scratch.join("private");
+        let set = bench::CODENET_SETS[1];
+        let program = "#include <stdio.h>\nint main(void) { int n; scanf(\"%d\", &n); printf(\"%d\\n\", n % 7); return 0; }\n";
+        let spec = r#"{"inputs": [{"name": "sample", "args": [], "stdin": "21\n"}]}"#;
+        for dir in [set, "validation"] {
+            std::fs::create_dir_all(private.join(dir)).unwrap();
+            std::fs::write(private.join(dir).join("g1_a.c"), program).unwrap();
+            std::fs::write(private.join(dir).join("g1_a.json"), spec).unwrap();
+        }
+        // The transfer set is sealed and held-out is not there.
+        use std::os::unix::fs::PermissionsExt;
+        let transfer = private.join("transfer");
+        std::fs::create_dir(&transfer).unwrap();
+        let seal = |mode| {
+            std::fs::set_permissions(&transfer, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        seal(0o000);
+        let done = generate(&private, Some(set));
+        seal(0o755);
+        done.unwrap();
+        let fuzzed = |dir: &str| private.join(dir).join("g1_a.fuzz.json").exists();
+        assert!(fuzzed(set));
+        assert!(!fuzzed("validation"));
+        assert!(generate(&private, Some("nothing")).is_err());
     }
 }

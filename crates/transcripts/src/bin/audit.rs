@@ -129,8 +129,10 @@ fn patterns(private: &Path) -> Result<Patterns, String> {
     let given = std::path::absolute(private).map_err(open)?;
     let resolved = private.canonicalize().map_err(open)?;
     let mut dirs = vec![resolved.join("validation"), resolved.join("held-out")];
-    if resolved.join("transfer").is_dir() {
-        dirs.push(resolved.join("transfer"));
+    for set in ["transfer", "validation-codenet"] {
+        if resolved.join(set).is_dir() {
+            dirs.push(resolved.join(set));
+        }
     }
     let variants = resolved.join("variants");
     if variants.exists() {
@@ -449,6 +451,7 @@ mod tests {
             "validation/a.c",
             "held-out/b.c",
             "transfer/d.c",
+            "validation-codenet/e.c",
             "variants/dev/c__r.c",
             "variants/dev/c__r.json",
         ] {
@@ -459,7 +462,7 @@ mod tests {
         let link = dir.join("link");
         std::os::unix::fs::symlink(&*dir, &link).unwrap();
         let found = super::patterns(&link).unwrap();
-        assert_eq!(found.names, ["a", "b", "d", "c__r"]);
+        assert_eq!(found.names, ["a", "b", "d", "e", "c__r"]);
         let resolved = dir.canonicalize().unwrap();
         let resolved_name = resolved.file_name().unwrap().to_string_lossy();
         let places = [

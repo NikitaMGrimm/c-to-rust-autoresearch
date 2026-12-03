@@ -33,6 +33,10 @@ the right one, and deleting code is welcome. A new dependency needs a reason.
 - **stage**: how far a translation got (`eval::Stage`); only `pass` succeeds.
 - **transfer**: a fourth private set, from IBM's Project CodeNet rather than
   TRACTOR, that no loop sees or is judged on.
+- **second validation set**: a fifth private set, `validation-codenet`, from
+  the CodeNet families after the transfer set's. No gate evaluates it; while
+  work on the transpiler goes on, read only how many of its programs are in
+  each stage, never a name or a refusal.
 - **variant**: a private copy of a program with renamed identifiers, changed
   constants or new inputs. **near-copy**: a private program that nearly
   repeats a dev program.

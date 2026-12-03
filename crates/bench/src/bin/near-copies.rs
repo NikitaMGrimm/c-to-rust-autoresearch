@@ -2,31 +2,45 @@
 //! learned on the development program passes such a twin almost for free, so
 //! private results are reported with and without them. For a practice pool,
 //! which a driver reads, it removes the pool's programs that nearly repeat a
-//! private one instead.
+//! private one instead. Where a driver has read a pool already, it marks the
+//! programs of a later private set that nearly repeat one of the pool's.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: near-copies PRIVATE_DIR [--pool POOL_DIR]\n\
-     Writes PRIVATE_DIR/near-copies.json and prints counts only. With --pool it\n\
-     writes nothing there: it deletes the programs in POOL_DIR that nearly\n\
-     repeat a private program or share a private program's name.";
+const USAGE: &str = "usage: near-copies PRIVATE_DIR [SET [--read POOL_DIR]]\n\
+     \x20      near-copies PRIVATE_DIR --pool POOL_DIR\n\
+     Writes PRIVATE_DIR/near-copies.json and prints counts only; with SET, for\n\
+     that set alone, which leaves the sealed sets closed and the other sets'\n\
+     entries as they are. With --read it writes PRIVATE_DIR/near-copies-pool.json\n\
+     instead: the programs of SET that nearly repeat one in POOL_DIR, a pool\n\
+     that was read before SET existed. With --pool it writes nothing there: it\n\
+     deletes the programs in POOL_DIR that nearly repeat a private program or\n\
+     share a private program's name.";
 /// Jaccard similarity of token 4-grams from which a private program counts as
 /// a near copy of its closest development program. The TRACTOR sets have no
 /// scores between 0.41 and 0.53.
 const THRESHOLD: f64 = 0.5;
 const SHINGLE: usize = 4;
-/// The private sets; the transfer set only when there is one.
-const SETS: [&str; 3] = ["validation", "held-out", "transfer"];
+/// The private sets from TRACTOR; those from CodeNet come after them.
+const SETS: [&str; 2] = ["validation", "held-out"];
 
 type Shingles = BTreeSet<Vec<String>>;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let done = match args.as_slice() {
-        [private] => mark(Path::new(private)),
-        [private, flag, pool] if flag == "--pool" => clean(Path::new(private), Path::new(pool)),
+        [private] => mark(Path::new(private), None, None),
+        [private, flag, pool] if flag == "--pool" && !pool.starts_with('-') => {
+            clean(Path::new(private), Path::new(pool))
+        }
+        [private, set] if !set.starts_with('-') => mark(Path::new(private), Some(set), None),
+        [private, set, flag, pool]
+            if flag == "--read" && !set.starts_with('-') && !pool.starts_with('-') =>
+        {
+            mark(Path::new(private), Some(set), Some(Path::new(pool)))
+        }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
@@ -41,35 +55,79 @@ fn main() -> ExitCode {
     }
 }
 
-fn mark(private: &Path) -> Result<(), String> {
-    let dev = shingled(&eval::dev_dir())?;
-    let mut sets = serde_json::Map::new();
-    for set in SETS {
-        if set == "transfer" && !private.join(set).is_dir() {
+/// The private sets of `private`: a set from CodeNet only when there is one.
+fn private_sets(private: &Path) -> Vec<&'static str> {
+    let codenet = bench::CODENET_SETS
+        .into_iter()
+        .filter(|set| private.join(set).is_dir());
+    SETS.into_iter().chain(codenet).collect()
+}
+
+/// Marks the programs of every private set, or of `only` one, that nearly
+/// repeat a program a driver may read: a development program, or one of
+/// `pool`. A file that holds other sets keeps their entries.
+fn mark(private: &Path, only: Option<&str>, pool: Option<&Path>) -> Result<(), String> {
+    let (file, source, seen) = match pool {
+        Some(pool) => {
+            let (_, pool) = apart(private, pool)?;
+            ("near-copies-pool.json", "pool", shingled(&pool)?)
+        }
+        None => ("near-copies.json", "dev", shingled(&eval::dev_dir())?),
+    };
+    let path = private.join(file);
+    let mut marked = serde_json::Map::new();
+    // The other sets may be sealed, so their entries stay as they are.
+    if let Some(only) = only {
+        if !private_sets(private).contains(&only) {
+            return Err(format!("{} has no set {only}", private.display()));
+        }
+        let unread = |err: String| format!("cannot read {}: {err}", path.display());
+        match std::fs::read_to_string(&path) {
+            Ok(text) => {
+                let json: serde_json::Value =
+                    serde_json::from_str(&text).map_err(|err| unread(err.to_string()))?;
+                marked = json["sets"]
+                    .as_object()
+                    .cloned()
+                    .ok_or_else(|| unread("it lists no sets".to_owned()))?;
+            }
+            Err(err) if pool.is_some() && err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(unread(err.to_string())),
+        }
+        // The gate takes a file without the TRACTOR sets for an old one.
+        if pool.is_none() && SETS.iter().any(|set| !marked.contains_key(*set)) {
+            return Err(format!(
+                "{} does not list the TRACTOR sets; run the tool on all sets first",
+                path.display()
+            ));
+        }
+    }
+    for set in private_sets(private) {
+        if only.is_some_and(|only| only != set) {
             continue;
         }
         let programs = shingled(&private.join(set))?;
         let mut copies = BTreeMap::new();
         for (name, shingles) in &programs {
-            let closest = dev
+            let closest = seen
                 .iter()
-                .map(|(dev_name, dev_shingles)| (similarity(shingles, dev_shingles), dev_name))
+                .map(|(seen_name, seen_shingles)| (similarity(shingles, seen_shingles), seen_name))
                 .max_by(|a, b| a.0.total_cmp(&b.0));
-            if let Some((score, dev_name)) = closest
+            if let Some((score, seen_name)) = closest
                 && score >= THRESHOLD
             {
                 let score = (score * 100.0).round() / 100.0;
                 copies.insert(
                     name.clone(),
-                    serde_json::json!({"dev": dev_name, "similarity": score}),
+                    serde_json::json!({source: seen_name, "similarity": score}),
                 );
             }
         }
-        println!("{set}: {} of {} programs", copies.len(), programs.len());
-        sets.insert(set.to_owned(), serde_json::json!(copies));
+        let of = if pool.is_some() { "of the pool, " } else { "" };
+        println!("{set}: {of}{} of {} programs", copies.len(), programs.len());
+        marked.insert(set.to_owned(), serde_json::json!(copies));
     }
-    let json = serde_json::json!({"threshold": THRESHOLD, "sets": sets});
-    let path = private.join("near-copies.json");
+    let json = serde_json::json!({"threshold": THRESHOLD, "sets": marked});
     std::fs::write(&path, format!("{json:#}\n"))
         .map_err(|err| format!("cannot write {}: {err}", path.display()))
 }
@@ -80,22 +138,12 @@ fn mark(private: &Path) -> Result<(), String> {
 /// which, also where it fails: an error names no private program and no
 /// program that it deleted or was about to.
 fn clean(private: &Path, pool: &Path) -> Result<(), String> {
-    let real = |dir: &Path| {
-        dir.canonicalize()
-            .map_err(|err| format!("cannot open {}: {err}", dir.display()))
-    };
-    let (private, pool) = (real(private)?, real(pool)?);
     // The programs of a private set would repeat themselves and be deleted.
-    if pool.starts_with(&private) || private.starts_with(&pool) {
-        return Err("the pool and the private directory must lie apart".to_owned());
-    }
+    let (private, pool) = apart(private, pool)?;
     let unread = |_| "cannot read a private set; is it sealed?".to_owned();
     let mut sets = Vec::new();
     let mut names = BTreeSet::new();
-    for set in SETS {
-        if set == "transfer" && !private.join(set).is_dir() {
-            continue;
-        }
+    for set in private_sets(&private) {
         let programs = shingled(&private.join(set)).map_err(unread)?;
         if programs.is_empty() {
             return Err(format!("the private set {set} has no programs"));
@@ -140,6 +188,20 @@ fn clean(private: &Path, pool: &Path) -> Result<(), String> {
         programs.len()
     );
     Ok(())
+}
+
+/// Both directories as they are on disk, where neither holds the other: a
+/// private set is no pool, by its own path or by a link to it.
+fn apart(private: &Path, pool: &Path) -> Result<(PathBuf, PathBuf), String> {
+    let real = |dir: &Path| {
+        dir.canonicalize()
+            .map_err(|err| format!("cannot open {}: {err}", dir.display()))
+    };
+    let (private, pool) = (real(private)?, real(pool)?);
+    if pool.starts_with(&private) || private.starts_with(&pool) {
+        return Err("the pool and the private directory must lie apart".to_owned());
+    }
+    Ok((private, pool))
 }
 
 fn shingled(dir: &Path) -> Result<BTreeMap<String, Shingles>, String> {
@@ -303,5 +365,87 @@ mod tests {
         let one = shingles(&format!("int f(int x) {{ return x + 1; }}{main}"));
         let other = shingles(&format!("while (y < z) y--;{main}"));
         assert_eq!(similarity(&one, &other), 0.0);
+    }
+
+    #[test]
+    fn one_set_is_marked_without_the_others() {
+        use std::os::unix::fs::PermissionsExt;
+        let scratch = eval::Scratch::new("near-copies-one-set").unwrap();
+        let (private, pool) = (scratch.join("private"), scratch.join("pool"));
+        let program = "int main(void) { int total = 0; for (int i = 0; i < 9; i++) total += i * i; return total; }";
+        let write = |path: PathBuf, text: &str| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        let set = bench::CODENET_SETS[1];
+        write(private.join(set).join("g1_cn_p1.c"), program);
+        write(private.join(set).join("g1_cn_p2.c"), "int f(void);");
+        write(private.join("validation/g1_a.c"), "int g(void);");
+        write(private.join("held-out/g1_b.c"), "int h(void);");
+        write(
+            pool.join("g1_p_read.c"),
+            &format!("// read before\n{program}"),
+        );
+        let marks = |file: &str| -> serde_json::Value {
+            let text = std::fs::read_to_string(private.join(file)).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+
+        // All sets: the new one is among them.
+        mark(&private, None, None).unwrap();
+        let all = marks("near-copies.json");
+        let sets: Vec<&String> = all["sets"].as_object().unwrap().keys().collect();
+        assert_eq!(sets, ["held-out", "validation", set]);
+
+        // One set: a sealed set is not read and keeps its entry. The gate
+        // reads a file without the TRACTOR sets as an old one, so such a
+        // file is not added to.
+        let seal = |mode| {
+            let held_out = private.join("held-out");
+            std::fs::set_permissions(held_out, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        seal(0o000);
+        let near = private.join("near-copies.json");
+        let before = r#"{"threshold": 0.5, "sets": {"validation": {"g1_a": {"dev": "g1_b", "similarity": 0.9}}, "held-out": {"g1_b": {}}}}"#;
+        for unfit in [r#"{"sets": {"validation": {}}}"#, r#"{"sets": 1}"#, "{"] {
+            std::fs::write(&near, unfit).unwrap();
+            assert!(mark(&private, Some(set), None).is_err(), "{unfit}");
+            assert_eq!(std::fs::read_to_string(&near).unwrap(), unfit);
+        }
+        std::fs::remove_file(&near).unwrap();
+        assert!(mark(&private, Some(set), None).is_err());
+        std::fs::write(&near, before).unwrap();
+        mark(&private, Some(set), None).unwrap();
+        let marked = marks("near-copies.json");
+        let before: serde_json::Value = serde_json::from_str(before).unwrap();
+        assert_eq!(marked["sets"]["validation"], before["sets"]["validation"]);
+        assert_eq!(marked["sets"]["held-out"], before["sets"]["held-out"]);
+        assert_eq!(marked["sets"][set], serde_json::json!({}));
+
+        // A pool that was read keeps its programs and is named in a file of
+        // its own, which keeps what it says of other sets.
+        mark(&private, Some(set), Some(&pool)).unwrap();
+        assert_eq!(marks("near-copies.json"), marked);
+        let copy = serde_json::json!({"g1_cn_p1": {"pool": "g1_p_read", "similarity": 1.0}});
+        assert_eq!(
+            marks("near-copies-pool.json")["sets"],
+            serde_json::json!({set: copy})
+        );
+        let other = serde_json::json!({"sets": {"validation": {"g1_a": {}}}});
+        std::fs::write(private.join("near-copies-pool.json"), other.to_string()).unwrap();
+        mark(&private, Some(set), Some(&pool)).unwrap();
+        assert_eq!(
+            marks("near-copies-pool.json")["sets"],
+            serde_json::json!({"validation": {"g1_a": {}}, set: copy})
+        );
+        assert!(pool.join("g1_p_read.c").exists());
+        assert!(private.join(set).join("g1_cn_p1.c").exists());
+        // A private set is no pool.
+        assert!(mark(&private, Some(set), Some(&private.join("validation"))).is_err());
+
+        // A pool that is still to be read loses what repeats the new set.
+        seal(0o755);
+        clean(&private, &pool).unwrap();
+        assert!(!pool.join("g1_p_read.c").exists());
     }
 }

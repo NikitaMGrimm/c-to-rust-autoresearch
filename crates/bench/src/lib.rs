@@ -17,6 +17,10 @@ pub fn sets(private: &Path) -> [(&'static str, PathBuf); 3] {
     ]
 }
 
+/// The private sets from Project CodeNet, each of which exists once `codenet`
+/// wrote it: the transfer set and the second validation set.
+pub const CODENET_SETS: [&str; 2] = ["transfer", "validation-codenet"];
+
 /// The comment that starts the `main` intake writes for a library test case.
 /// The rest of the file is that `main`, which is not TRACTOR's code.
 pub const GENERATED_MAIN: &str =

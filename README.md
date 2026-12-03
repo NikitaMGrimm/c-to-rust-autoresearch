@@ -65,8 +65,8 @@ counts.
 ## Benchmarks
 
 [bench/](bench/README.md) holds the development set, converted from DARPA's
-TRACTOR test corpus. The validation and held-out sets are private, and so is a
-transfer set from IBM's Project CodeNet.
+TRACTOR test corpus. The validation and held-out sets are private, and so are a
+transfer set and a second validation set from IBM's Project CodeNet.
 
 ## Research loop
 
@@ -192,7 +192,9 @@ cargo run -p eval --bin transfer -- PRIVATE_DIR RUN [--set held-out] [--jobs N]
 
 It builds each commit's transpiler as the gate does, appends the results to
 `PRIVATE_DIR/runs/RUN/transfer.jsonl` or `held-out.jsonl`, skips commits
-already there and prints no results.
+already there and prints no results. With `--set validation-codenet` it
+evaluates the second validation set, which is not sealed, in the same way
+while a run is paused.
 
 ## Model usage
 
