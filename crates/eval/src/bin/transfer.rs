@@ -1,9 +1,12 @@
-//! Evaluates a sealed private set on the commits a run kept, as the gate
-//! evaluates the other sets: the transfer set, from Project CodeNet, or
-//! held-out. No loop sees either and the gate never evaluates them. Transfer
-//! shows whether rules learned on TRACTOR carry over to programs from another
-//! source; held-out gives the final results. The results go to the run's
-//! private directory only, so the tool prints nothing but its progress.
+//! Evaluates a private set that the gate does not evaluate on the commits a
+//! run kept, as the gate evaluates the other sets: the transfer set, from
+//! Project CodeNet, held-out, or the second validation set, from CodeNet too.
+//! No loop sees any of them. Transfer shows whether rules learned on TRACTOR
+//! carry over to programs from another source; held-out gives the final
+//! results; the second validation set gives a run a score on unseen programs
+//! that moves, which TRACTOR's few validation programs do not. The results go
+//! to the run's private directory only, so the tool prints nothing but its
+//! progress.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -12,15 +15,17 @@ use std::process::{Command, ExitCode};
 use eval::Stage;
 
 const USAGE: &str = "usage: transfer PRIVATE_DIR RUN [--set SET] [--jobs N]\n\
-     Evaluates PRIVATE_DIR/SET, transfer by default or held-out, on the start of\n\
+     Evaluates PRIVATE_DIR/SET, transfer by default, held-out or\n\
+     validation-codenet, on the start of\n\
      run RUN and on every commit that PRIVATE_DIR/runs/RUN/log.jsonl shows kept\n\
      and the branch run/RUN holds, and appends the results to\n\
      PRIVATE_DIR/runs/RUN/SET.jsonl, skipping commits already there. Prints no\n\
      results. Run it from a clean checkout of main while no run is going: its\n\
      load would change a gate's timings.";
 
-/// The sets that stay sealed while a run is going.
-const SETS: [&str; 2] = ["transfer", "held-out"];
+/// The sets that the gate does not evaluate. The first two stay sealed while
+/// a run is going.
+const SETS: [&str; 3] = ["transfer", "held-out", "validation-codenet"];
 
 struct Args {
     private: PathBuf,
@@ -220,6 +225,8 @@ mod tests {
         );
         let held_out = parsed(&["private", "wp2-1", "--set", "held-out"]).unwrap();
         assert_eq!(held_out.set, "held-out");
+        let second = parsed(&["private", "wp2-1", "--set", "validation-codenet"]).unwrap();
+        assert_eq!(second.set, "validation-codenet");
         assert_eq!(
             parsed(&["private", "wp2-1", "--jobs", "4"]).unwrap().jobs,
             4

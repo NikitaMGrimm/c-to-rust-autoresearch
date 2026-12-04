@@ -6,7 +6,9 @@ at revision `37960ee08a7c644ee66e29855eca33903f702e67`, under the MIT licence in
 [LICENSE-TRACTOR](LICENSE-TRACTOR). Only the development set is here. The
 validation and held-out sets are in a private repository, so the research
 loop never sees them. So is a transfer set from IBM's Project CodeNet, which
-shows whether the loop's rules carry over to programs from another source.
+shows whether the loop's rules carry over to programs from another source,
+and a second validation set from CodeNet, which gives a run a score on unseen
+programs that TRACTOR's few validation programs are too few for.
 
 Agent-written and hand-written programs are not part of any set for now.
 
@@ -93,9 +95,10 @@ Most library programs land in G5: libraries use `void *`, `goto` cleanup,
 unions and function pointers, and a program's group is the highest feature
 anywhere in its file, although its test calls one function.
 
-The private sets, the transfer set included, are fixed by their manifest,
+The private sets, the transfer set and the second validation set included,
+are fixed by their manifest,
 whose SHA-256 is
-`633bf00653a6196b5cd99de2ae867f6aed09cd1db0b674649cf4111ffbedcc50`.
+`199bb8d6abd4983e7b50806f1ef06e98b5cb3f2b7bbb2633ff3dda6998c33dc5`.
 
 TRACTOR's programs are public, so a loop agent with network access could still
 find the validation and held-out programs. The loop must run without network.
@@ -135,8 +138,8 @@ Renamed variants kept every input of their original.
 
 TRACTOR gives most programs a few inputs, and a translation can pass all of
 them while getting C's behaviour wrong elsewhere.
-`cargo run -p bench --bin fuzz -- PRIVATE_DIR` changes each program's inputs at
-random: numbers become edge values such as `2147483648`, neighbours or other
+`cargo run -p bench --bin fuzz -- PRIVATE_DIR [SET]` changes each program's
+inputs, in every set or in `SET` alone, at random: numbers become edge values such as `2147483648`, neighbours or other
 digits; arguments and lines of standard input are dropped, repeated or cut
 off; single characters are deleted, replaced or inserted. A candidate is kept
 when it passes the same C checks as the benchmarks and the C program prints or
@@ -153,6 +156,7 @@ files.
 | Validation | 175 | 20 | 24 |
 | Held-out | 159 | 20 | 22 |
 | Transfer | 1,313 | 190 | 200 |
+| Second validation | 2,017 | 288 | 300 |
 
 The evaluator reports them as a separate result for now, so the pass rule
 stays as it is. Of the four hand translations of dev programs that pass, two
@@ -171,13 +175,15 @@ intake generates for a library test case. A private program
 counts as a near-copy from 0.5; no pair from TRACTOR scores between 0.41 and
 0.53. The list stays private, and results for the private sets are reported
 with and without near-copies. The gate logs both validation scores; its decision uses
-all programs.
+all programs. `near-copies PRIVATE_DIR SET` compares one set alone and leaves
+the entries of the other sets, which may be sealed, as they are.
 
 | Set | Near-copies | Programs |
 |---|---:|---:|
 | Validation | 10 | 24 |
 | Held-out | 4 | 22 |
 | Transfer | 0 | 200 |
+| Second validation | 0 | 300 |
 
 ## Transfer set
 
@@ -227,6 +233,59 @@ solution tried was left out.
 | Solutions that parse a number beyond `int` | 2 |
 | Families without a program in 10 solutions | 7 |
 
+## Second validation set
+
+The validation set has 24 programs, 14 of them no near-copies. One program is
+4 points of its score, and the score stands still over most of a run. The
+second validation set, `validation-codenet`, holds 300 programs from the
+families of Project CodeNet that follow those of the transfer set:
+
+```sh
+cargo run -p bench --bin codenet -- CODENET_DIR PRIVATE_DIR --validation
+```
+
+The families are in the same seeded order and a family's program is chosen
+by the same rule as for the transfer set. The tool skips as many families as
+`PRIVATE_DIR/codenet.json` says the transfer set tried, so a family is in one
+of the two sets at most, and it stops where that file counts other families
+than the archive has. It writes `PRIVATE_DIR/validation-codenet` and
+`PRIVATE_DIR/validation-codenet.json` and leaves the transfer set as it is.
+
+| Group | Programs |
+|---|---:|
+| G1 | 54 |
+| G2 | 140 |
+| G3 | 27 |
+| G4 | 21 |
+| G5 | 58 |
+| Total | 300 |
+
+178 programs come from AIZU and 122 from AtCoder. They took the 312 families
+after the transfer set's 207:
+
+| Left out | Count |
+|---|---:|
+| Solutions that do not build with the default C flags | 65 |
+| Solutions whose output differs from CodeNet's expected output | 25 |
+| Solutions with a sanitizer error on the sample | 21 |
+| Solutions that read uninitialised memory | 5 |
+| Solutions where an optimised build disagrees with the sanitized one | 1 |
+| Solutions that parse a number beyond `int` | 1 |
+| Families without a program in 10 solutions | 12 |
+
+No program nearly repeats a development program, and none a program of the
+practice pool that the run's driver had read by then. The
+reference checks are those of the evaluator at the time of the build, a
+month after the transfer set's.
+
+The set has no development part. No loop reads its programs and no gate
+evaluates it: `transfer --set validation-codenet` evaluates it on the commits
+a run kept, and while work on the transpiler goes on only the number of
+programs in each stage is read from the result, since a program's name or
+its refusal would say what to build next. Programs of the transfer set's
+source are thereby scored during a run; the transfer set itself stays sealed
+until the end.
+
 ## Practice pool
 
 The development set is small, and a driver that has passed most of it has
@@ -257,9 +316,14 @@ source that you would run so. The collection itself runs through
 
 `cargo run -p bench --bin near-copies -- PRIVATE_DIR --pool POOL_DIR` then
 deletes the pool's programs that are near-copies of a validation, held-out
-or transfer program, and those that have the name of a private program or
-variant. It prints how many, also where it fails, and writes nothing to
-`PRIVATE_DIR`; the pool must lie outside it. A driver gets the pool only
+or transfer program or of one of the second validation set, and those that
+have the name of a private program or variant. It prints how many, also where it fails, and writes nothing to
+`PRIVATE_DIR`; the pool must lie outside it. A private set that is made
+after a driver has read the pool cannot be kept out of it that way:
+`near-copies PRIVATE_DIR SET --read POOL_DIR` deletes nothing and writes the
+programs of `SET` that nearly repeat a pool program to
+`PRIVATE_DIR/near-copies-pool.json`, so that the set's results can be given
+without them. A driver gets the pool only
 after this.
 
 ## Generated programs
@@ -332,7 +396,8 @@ cargo run -p bench --bin intake -- ~/.cache/c-to-rust-autoresearch/tractor ../c-
 The first argument is where the corpus is fetched. Keep it outside this
 repository, because it contains the validation and held-out programs too. The
 second argument is a checkout of the private repository. Run `variants` after
-`intake`, then `fuzz` (`intake` removes the fuzzed inputs), then update the
+`intake`, then `fuzz` (`intake` removes the fuzzed inputs; `fuzz PRIVATE_DIR
+SET` fuzzes one set and leaves the others closed), then update the
 manifest as the private README describes, and run `near-copies` whenever a set
 changes. `generate` needs only the seed and can run at any time. The transfer set comes from an unpacked
 [Project_CodeNet.tar.gz](https://codait-cos-dax.s3.us.cloud-object-storage.appdomain.cloud/dax-project-codenet/1.0.0/Project_CodeNet.tar.gz),
@@ -342,4 +407,6 @@ also kept outside this repository, since it contains the transfer programs:
 cargo run -p bench --bin codenet -- ~/.cache/c-to-rust-autoresearch/codenet/Project_CodeNet ../c-to-rust-autoresearch-holdout
 ```
 
-Run it before `fuzz`, which gives its programs fuzzed inputs too.
+Run it before `fuzz`, which gives its programs fuzzed inputs too. The second
+validation set comes from the same archive, after the transfer set, with
+`--validation`.

@@ -121,7 +121,7 @@ inside this one when the agent runs `eval`.
 ```text
 TRACTOR corpus ──intake──> bench/dev            (public)
                       └──> validation, held-out (private)
-Project CodeNet ──codenet──> transfer           (private)
+Project CodeNet ──codenet──> transfer, validation-codenet (private)
 TRACTOR sets ──variants──> PRIVATE_DIR/variants/SET
 each set ──fuzz──────> NAME.fuzz.json next to each program
 private sets ──near-copies──> PRIVATE_DIR/near-copies.json
@@ -193,7 +193,9 @@ the passes that fail their fuzzed inputs, the passes that are not strict and
 the tool versions. It skips
 commits already there and prints only its progress, since the results stay
 sealed like held-out. Its load would change a gate's timings, so it runs
-while no run is going.
+while no run is going. `--set validation-codenet` evaluates the second
+validation set the same way. That set is not sealed, since its score is read
+while a run goes on, but only as the number of programs in each stage.
 
 ## A driver
 
