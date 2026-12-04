@@ -95,9 +95,10 @@ Most library programs land in G5: libraries use `void *`, `goto` cleanup,
 unions and function pointers, and a program's group is the highest feature
 anywhere in its file, although its test calls one function.
 
-The private sets, the transfer set included, are fixed by their manifest,
+The private sets, the transfer set and the second validation set included,
+are fixed by their manifest,
 whose SHA-256 is
-`633bf00653a6196b5cd99de2ae867f6aed09cd1db0b674649cf4111ffbedcc50`.
+`199bb8d6abd4983e7b50806f1ef06e98b5cb3f2b7bbb2633ff3dda6998c33dc5`.
 
 TRACTOR's programs are public, so a loop agent with network access could still
 find the validation and held-out programs. The loop must run without network.
@@ -155,6 +156,7 @@ files.
 | Validation | 175 | 20 | 24 |
 | Held-out | 159 | 20 | 22 |
 | Transfer | 1,313 | 190 | 200 |
+| Second validation | 2,017 | 288 | 300 |
 
 The evaluator reports them as a separate result for now, so the pass rule
 stays as it is. Of the four hand translations of dev programs that pass, two
@@ -181,6 +183,7 @@ the entries of the other sets, which may be sealed, as they are.
 | Validation | 10 | 24 |
 | Held-out | 4 | 22 |
 | Transfer | 0 | 200 |
+| Second validation | 0 | 300 |
 
 ## Transfer set
 
@@ -247,6 +250,33 @@ by the same rule as for the transfer set. The tool skips as many families as
 of the two sets at most, and it stops where that file counts other families
 than the archive has. It writes `PRIVATE_DIR/validation-codenet` and
 `PRIVATE_DIR/validation-codenet.json` and leaves the transfer set as it is.
+
+| Group | Programs |
+|---|---:|
+| G1 | 54 |
+| G2 | 140 |
+| G3 | 27 |
+| G4 | 21 |
+| G5 | 58 |
+| Total | 300 |
+
+178 programs come from AIZU and 122 from AtCoder. They took the 312 families
+after the transfer set's 207:
+
+| Left out | Count |
+|---|---:|
+| Solutions that do not build with the default C flags | 65 |
+| Solutions whose output differs from CodeNet's expected output | 25 |
+| Solutions with a sanitizer error on the sample | 21 |
+| Solutions that read uninitialised memory | 5 |
+| Solutions where an optimised build disagrees with the sanitized one | 1 |
+| Solutions that parse a number beyond `int` | 1 |
+| Families without a program in 10 solutions | 12 |
+
+No program nearly repeats a development program, and none a program of the
+practice pool that the run's driver had read by then. The
+reference checks are those of the evaluator at the time of the build, a
+month after the transfer set's.
 
 The set has no development part. No loop reads its programs and no gate
 evaluates it: `transfer --set validation-codenet` evaluates it on the commits
