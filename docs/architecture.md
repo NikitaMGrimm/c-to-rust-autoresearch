@@ -144,7 +144,8 @@ refactorings with a `refactor(transpiler)` subject. Otherwise it builds both
 transpilers from `git archive` in the sandbox, after fetching dependencies
 outside it, and evaluates them on the development set, the private validation
 set, the private variants of the development set and, where the private
-directory has them, the [generated programs](../bench/README.md#generated-programs).
+directory has them, the [generated programs](../bench/README.md#generated-programs)
+and the [second validation set](../bench/README.md#second-validation-set).
 It never evaluates
 held-out, which stays sealed until the work on the transpiler is over.
 
@@ -170,7 +171,11 @@ trade refusals for wrong programs. The log counts such programs per set as
 `newly_wrong` and `newly_not_compiling`,
 and the printed reason names neither set nor program. The generated
 programs decide nothing else: their passes are only logged, as the variants'
-are. Every result goes to
+are, and so are those of the second validation set. For each set the log
+names the programs whose stage changed; for the second validation set it
+holds the number of programs in each stage instead, since that set's score
+is read while a run goes on and a name would say what to build next. Every
+result goes to
 `PRIVATE_DIR/loop/log.jsonl`, or with `--run ID` to
 `PRIVATE_DIR/runs/ID/log.jsonl`, with the scores of the private sets without [near-copies](../bench/README.md#near-copies),
 the passes that fail their fuzzed inputs and the passes that are not strict. The gate prints only the

@@ -88,7 +88,7 @@ own as tests.
    It counts strict passes only. It keeps a rule when the development score
    rises, and a refactoring or a fix when it does not drop; in both cases the
    validation score may not drop, and no program on any of these sets or
-   among private generated programs that had no running translation may run wrong: stop, run too long or
+   among private generated programs or those of a second private validation set that had no running translation may run wrong: stop, run too long or
    print something else, and none that was refused may get Rust that does not compile. Refuse what a rule cannot translate correctly. Where the owner's message says that the
    run keeps steady rules, a rule is judged as a fix is, and one judging is
    one construct family, whether or not a development program passes with

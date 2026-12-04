@@ -2,7 +2,8 @@
 //! own code, so it runs only from a clean checkout of main outside the loop
 //! agent's clone. It evaluates the base and the candidate transpiler on the
 //! development set, the private validation set, the private variants of
-//! the development set and the private generated programs, appends everything to a private log and prints only
+//! the development set, the private generated programs and the second
+//! validation set, appends everything to a private log and prints only
 //! what the loop agent may see. It never evaluates held-out, which stays
 //! sealed until a run is over; the `transfer` tool evaluates it then.
 
@@ -48,6 +49,10 @@ struct Args {
     strict: bool,
     run: Option<String>,
 }
+
+/// The second validation set. Its pass count decides nothing; its log entry
+/// names no program, since whoever steers a run reads that log.
+const SECOND_VALIDATION: &str = "validation-codenet";
 
 /// The gate's arguments, without the program name, or `None` for a usage error.
 fn parse_args(args: impl IntoIterator<Item = String>) -> Option<Args> {
@@ -115,6 +120,53 @@ fn main() -> ExitCode {
     }
 }
 
+/// The sets a judging evaluates, with their directories.
+fn sets(private: &Path) -> Vec<(&'static str, PathBuf)> {
+    let mut sets = vec![
+        ("dev", eval::dev_dir()),
+        ("validation", private.join("validation")),
+        ("dev_variants", private.join("variants/dev")),
+    ];
+    // A private directory from before the tool that makes one of these has
+    // none.
+    for set in ["generated", SECOND_VALIDATION] {
+        let dir = private.join(set);
+        if dir.is_dir() {
+            sets.push((set, dir));
+        }
+    }
+    sets
+}
+
+/// What the log tells of a set's programs, under its key: each program whose
+/// stage changed, with both stages, or for the second validation set the
+/// number of programs in each stage.
+fn programs_logged(
+    set: &str,
+    base: &BTreeMap<String, Stage>,
+    candidate: &BTreeMap<String, Stage>,
+) -> (&'static str, serde_json::Value) {
+    if set == SECOND_VALIDATION {
+        let counts = |stages: &BTreeMap<String, Stage>| {
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for stage in stages.values() {
+                *counts.entry(stage.as_str()).or_default() += 1;
+            }
+            counts
+        };
+        let stages = serde_json::json!({"base": counts(base), "candidate": counts(candidate)});
+        return ("stages", stages);
+    }
+    let changed: BTreeMap<&str, [&str; 2]> = candidate
+        .iter()
+        .filter_map(|(name, &stage)| {
+            let old = base.get(name).map_or("missing", |old| old.as_str());
+            (old != stage.as_str()).then_some((name.as_str(), [old, stage.as_str()]))
+        })
+        .collect();
+    ("changed", serde_json::json!(changed))
+}
+
 fn gate(args: &Args) -> Result<bool, String> {
     if let Some(problem) = untrusted(Path::new(eval::REPO))? {
         return Err(problem);
@@ -136,16 +188,7 @@ fn gate(args: &Args) -> Result<bool, String> {
         "--verify",
         &format!("{}^{{commit}}", args.candidate),
     ])?;
-    let mut sets: Vec<(&'static str, PathBuf)> = vec![
-        ("dev", eval::dev_dir()),
-        ("validation", args.private.join("validation")),
-        ("dev_variants", args.private.join("variants/dev")),
-    ];
-    // A private directory from before the generate tool has none.
-    let generated = args.private.join("generated");
-    if generated.is_dir() {
-        sets.push(("generated", generated));
-    }
+    let sets = sets(&args.private);
 
     let near_copies = near_copies(&args.private)?;
     let repo = Path::new(eval::REPO);
@@ -181,18 +224,12 @@ fn gate(args: &Args) -> Result<bool, String> {
         .iter()
         .filter_map(|(set, _)| Some((*set, before.get(set)?, after.get(set)?)))
         .map(|(set, base_stages, candidate_stages)| {
-            let changed: BTreeMap<&str, [&str; 2]> = candidate_stages
-                .iter()
-                .filter_map(|(name, &stage)| {
-                    let old = base_stages.get(name).map_or("missing", |old| old.as_str());
-                    (old != stage.as_str()).then_some((name.as_str(), [old, stage.as_str()]))
-                })
-                .collect();
+            let (key, programs) = programs_logged(set, base_stages, candidate_stages);
             let mut json = serde_json::json!({
                 "base": passes(&before, set),
                 "candidate": passes(&after, set),
                 "total": candidate_stages.len(),
-                "changed": changed,
+                key: programs,
                 "passes_failing_fuzz": {
                     "base": failing_fuzz(&fuzz_before, set),
                     "candidate": failing_fuzz(&fuzz_after, set),
@@ -383,7 +420,13 @@ fn wrong_rejection(before: &Results, after: &Results, dev_only: bool) -> Option<
     let judged: &[&str] = if dev_only {
         &["dev"]
     } else {
-        &["dev", "validation", "dev_variants", "generated"]
+        &[
+            "dev",
+            "validation",
+            "dev_variants",
+            "generated",
+            SECOND_VALIDATION,
+        ]
     };
     let wrong =
         |set: &&str| newly_wrong(before, after, set) + newly_not_compiling(before, after, set) > 0;
@@ -492,16 +535,58 @@ mod tests {
         assert!(!wrong(&before, &before, false));
         assert!(!wrong(&Results::new(), &Results::new(), false));
         // Each private set rejects, but not where only development decides.
-        for set in ["validation", "dev_variants", "generated"] {
+        for set in ["validation", "dev_variants", "generated", SECOND_VALIDATION] {
             let stages = |stage| BTreeMap::from([("p".to_owned(), stage)]);
             let before = Results::from([(set, stages(TranspileFail))]);
             let after = Results::from([(set, stages(Panic))]);
             assert!(wrong(&before, &after, false) && !wrong(&before, &after, true));
         }
         // The loop agent reads the reason.
-        for word in ["dev", "validation", "variant", "p0"] {
+        for word in ["dev", "validation", "variant", "codenet", "p0"] {
             assert!(!NEWLY_WRONG.contains(word));
         }
+    }
+
+    #[test]
+    fn the_second_validation_set_is_evaluated_where_it_exists_and_logged_without_names() {
+        let private = eval::Scratch::new("gate-sets").unwrap();
+        let names = |private: &Path| -> Vec<&str> {
+            sets(private).into_iter().map(|(set, _)| set).collect()
+        };
+        assert_eq!(names(&private), ["dev", "validation", "dev_variants"]);
+        std::fs::create_dir(private.join(SECOND_VALIDATION)).unwrap();
+        assert_eq!(names(&private).last(), Some(&SECOND_VALIDATION));
+        assert_eq!(
+            sets(&private).last().unwrap().1,
+            private.join("validation-codenet")
+        );
+
+        use Stage::{Mismatch, Pass, TranspileFail};
+        let stages = |stages: [Stage; 3]| -> BTreeMap<String, Stage> {
+            let named = stages.into_iter().enumerate();
+            named
+                .map(|(i, stage)| (format!("g1_cn_p{i}"), stage))
+                .collect()
+        };
+        let base = stages([Pass, TranspileFail, TranspileFail]);
+        let candidate = stages([Pass, Mismatch, TranspileFail]);
+        let (key, logged) = programs_logged(SECOND_VALIDATION, &base, &candidate);
+        assert_eq!(key, "stages");
+        assert_eq!(
+            logged,
+            serde_json::json!({
+                "base": {"pass": 1, "transpile_fail": 2},
+                "candidate": {"mismatch": 1, "pass": 1, "transpile_fail": 1},
+            })
+        );
+        assert!(!logged.to_string().contains("g1_cn"));
+        // The other sets name the programs whose stage changed.
+        let (key, logged) = programs_logged("validation", &base, &candidate);
+        assert_eq!(key, "changed");
+        assert_eq!(
+            logged,
+            serde_json::json!({"g1_cn_p1": ["transpile_fail", "mismatch"]})
+        );
     }
 
     #[test]
