@@ -224,12 +224,10 @@ fn gate(args: &Args) -> Result<bool, String> {
         .iter()
         .filter_map(|(set, _)| Some((*set, before.get(set)?, after.get(set)?)))
         .map(|(set, base_stages, candidate_stages)| {
-            let (key, programs) = programs_logged(set, base_stages, candidate_stages);
             let mut json = serde_json::json!({
                 "base": passes(&before, set),
                 "candidate": passes(&after, set),
                 "total": candidate_stages.len(),
-                key: programs,
                 "passes_failing_fuzz": {
                     "base": failing_fuzz(&fuzz_before, set),
                     "candidate": failing_fuzz(&fuzz_after, set),
@@ -241,6 +239,8 @@ fn gate(args: &Args) -> Result<bool, String> {
                 "newly_wrong": newly_wrong(&before, &after, set),
                 "newly_not_compiling": newly_not_compiling(&before, &after, set),
             });
+            let (key, programs) = programs_logged(set, base_stages, candidate_stages);
+            json[key] = programs;
             if let Some(copies) = near_copies.get(set) {
                 let (base, _) = passes_without(base_stages, copies);
                 let (candidate, total) = passes_without(candidate_stages, copies);

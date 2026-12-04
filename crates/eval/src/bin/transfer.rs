@@ -1,10 +1,12 @@
-//! Evaluates a private set that the gate does not evaluate on the commits a
-//! run kept, as the gate evaluates the other sets: the transfer set, from
-//! Project CodeNet, held-out, or the second validation set, from CodeNet too.
-//! No loop sees any of them. Transfer shows whether rules learned on TRACTOR
-//! carry over to programs from another source; held-out gives the final
-//! results; the second validation set gives a run a score on unseen programs
-//! that moves, which TRACTOR's few validation programs do not. The results go
+//! Evaluates a private set on the commits a run kept, as the gate evaluates
+//! its sets: the transfer set, from Project CodeNet, and held-out, which the
+//! gate never evaluates, or the second validation set, from CodeNet too,
+//! which the gate evaluates at each judging without keeping each program's
+//! stage. No loop sees any of them. Transfer shows whether rules learned on
+//! TRACTOR carry over to programs from another source; held-out gives the
+//! final results; the second validation set gives a run a score on unseen
+//! programs that moves, which TRACTOR's few validation programs do not, and
+//! this tool gives its history by program. The results go
 //! to the run's private directory only, so the tool prints nothing but its
 //! progress.
 
@@ -23,8 +25,8 @@ const USAGE: &str = "usage: transfer PRIVATE_DIR RUN [--set SET] [--jobs N]\n\
      results. Run it from a clean checkout of main while no run is going: its\n\
      load would change a gate's timings.";
 
-/// The sets that the gate does not evaluate. The first two stay sealed while
-/// a run is going.
+/// The sets this tool evaluates. The gate does not evaluate the first two,
+/// which stay sealed while a run is going.
 const SETS: [&str; 3] = ["transfer", "held-out", "validation-codenet"];
 
 struct Args {
