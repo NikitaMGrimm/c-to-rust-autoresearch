@@ -84,11 +84,11 @@ own as tests.
    `refactor(transpiler): ...` or `fix(transpiler): ...`. The gate knows the kind of a step by this.
 5. Have it judged: `local/judge`. The gate builds the commit and the last
    kept one in its sandbox and evaluates both on the development set, a
-   private validation set and private variants of the development programs.
+   private validation set, private variants of the development programs,
+   private generated programs and a second private validation set.
    It counts strict passes only. It keeps a rule when the development score
    rises, and a refactoring or a fix when it does not drop; in both cases the
-   validation score may not drop, and no program on any of these sets or
-   among private generated programs that had no running translation may run wrong: stop, run too long or
+   validation score may not drop, and no program on any of these sets that had no running translation may run wrong: stop, run too long or
    print something else, and none that was refused may get Rust that does not compile. Refuse what a rule cannot translate correctly. Where the owner's message says that the
    run keeps steady rules, a rule is judged as a fix is, and one judging is
    one construct family, whether or not a development program passes with

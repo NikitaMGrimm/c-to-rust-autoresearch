@@ -278,13 +278,19 @@ practice pool that the run's driver had read by then. The
 reference checks are those of the evaluator at the time of the build, a
 month after the transfer set's.
 
-The set has no development part. No loop reads its programs and no gate
-evaluates it: `transfer --set validation-codenet` evaluates it on the commits
-a run kept, and while work on the transpiler goes on only the number of
-programs in each stage is read from the result, since a program's name or
-its refusal would say what to build next. Programs of the transfer set's
-source are thereby scored during a run; the transfer set itself stays sealed
-until the end.
+The set has no development part and no loop reads its programs. Where the
+private directory has the set, the gate evaluates it at every judging and
+rejects a commit with which one of its programs turns newly wrong, as on the
+other private sets. Its pass count decides nothing: a commit is not rejected
+for lowering it. The gate's log holds
+the number of the set's programs in each stage and no name.
+`transfer --set validation-codenet` evaluates the set on the commits a run
+kept, which gives its history for a run from before the gate evaluated it.
+While work on the transpiler goes on only the number of programs in each
+stage is read from either result, since a program's name or its refusal
+would say what to build next. Programs of the transfer set's source are
+thereby scored during a run; the transfer set itself stays sealed until the
+end.
 
 ## Practice pool
 
