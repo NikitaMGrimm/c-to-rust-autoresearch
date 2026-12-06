@@ -292,6 +292,63 @@ would say what to build next. Programs of the transfer set's source are
 thereby scored during a run; the transfer set itself stays sealed until the
 end.
 
+## Practice set from CodeNet
+
+The transfer set and the second validation set are never read, so they
+cannot say which rule is missing. A practice set of CodeNet programs that a
+driver may read does: the transpiler's refusals are counted by kind on it,
+and a change is scored on it before its judging. It is no benchmark set. No
+gate evaluates it and it is not in this repository.
+
+```sh
+cargo run -p bench --bin codenet -- CODENET_DIR PRIVATE_DIR --practice OUT_DIR
+cargo run -p bench --bin near-copies -- PRIVATE_DIR --pool OUT_DIR
+```
+
+The first command takes the families after those that both private sets
+tried, in the same seeded order and by the same rule, so a family of the
+archive that the private sets were taken from is in one of the three sets at
+most. That holds for the archive's list of identical problems as it was
+then: the tool sees that a private program's own problem has moved to
+another family, but not that another problem of its family has. It checks
+both sets' reports against that order and stops where one does not fit; it
+takes the reports as the tool wrote them and cannot tell one that was
+written by hand to fit. It writes the programs and their report,
+`codenet-practice.json`, to `OUT_DIR`, which must not exist and must lie
+outside the private directory, and writes nothing to the private directory.
+The second command deletes the programs that nearly repeat a private
+program and takes them out of the report, so that nothing says which they
+were; it needs the sealed sets open and prints two counts. It stops before
+it deletes anything when the report is a link, which could lead to a report
+of the private directory. Nobody reads `OUT_DIR` before it has ended
+without an error; after an error it is run again.
+
+The tool also stops when an earlier set's report does not hold the set's
+whole size with a family of its own for each program, counts more families than the archive has, or names a program after
+another family than the archive now puts its problem in.
+
+600 programs came from the 639 families after the 519 of the private sets;
+40 of them nearly repeat a private program and were deleted, so the set
+holds 560. 1,706 of CodeNet's 2,864 families with a verified sample were
+never tried. This set was built before `near-copies` took the deleted
+programs out of the report itself; a separate step did the same then.
+
+| Left out | Count |
+|---|---:|
+| Solutions that do not build with the default C flags | 174 |
+| Solutions whose output differs from CodeNet's expected output | 49 |
+| Solutions with a sanitizer error on the sample | 47 |
+| Solutions that parse a number beyond `int` | 44 |
+| Solutions that read uninitialised memory | 5 |
+| Solutions that do not run the same twice | 1 |
+| Solutions over the time limit | 1 |
+| Families without a program in 10 solutions | 39 |
+
+From this set on, a driver has read programs of the source of the second
+validation set and the transfer set. Their programs stay unseen; their
+source does not. A run's results on them are reported as before or after
+the practice set was read.
+
 ## Practice pool
 
 The development set is small, and a driver that has passed most of it has

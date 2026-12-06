@@ -8,41 +8,62 @@
 //! With `--validation` it samples a second validation set from the families
 //! that follow in that order, since TRACTOR gives too few validation programs
 //! for a score that moves. The transfer set stays as it is.
+//!
+//! With `--practice OUT_DIR` it samples a practice set from the families after
+//! those of both private sets and writes it outside the private directory:
+//! programs that a driver may read, to count what the transpiler refuses in
+//! programs of this source. Both private sets stay as they are.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: codenet CODENET_DIR PRIVATE_DIR [--validation]\n\
+const USAGE: &str = "usage: codenet CODENET_DIR PRIVATE_DIR [--validation | --practice OUT_DIR]\n\
      CODENET_DIR is an unpacked Project_CodeNet; keep it outside this repository.\n\
      Writes PRIVATE_DIR/transfer and PRIVATE_DIR/codenet.json. With --validation\n\
      it writes PRIVATE_DIR/validation-codenet and\n\
      PRIVATE_DIR/validation-codenet.json instead, from the families after those\n\
-     that the transfer set tried, and leaves the transfer set as it is.";
+     that the transfer set tried, and leaves the transfer set as it is. With\n\
+     --practice it writes a practice set, with its report codenet-practice.json,\n\
+     to OUT_DIR, which must not exist and must lie outside PRIVATE_DIR, from the\n\
+     families after those that both private sets tried, and writes nothing to\n\
+     PRIVATE_DIR. Nobody reads OUT_DIR before `near-copies PRIVATE_DIR --pool\n\
+     OUT_DIR` has deleted its near-copies of private programs.";
 
-/// One of the two sets: its directory in the private directory, the report
-/// beside it and its number of programs.
+/// One of the sets: its directory, the report of it and its number of
+/// programs. The private sets lie in the private directory with their reports
+/// beside them; the practice set lies with its report in a directory of its
+/// own.
 #[derive(Clone, Copy)]
 struct Set {
     name: &'static str,
     report: &'static str,
     size: usize,
-    /// Whether the set starts after the families that the transfer set tried.
-    follows_transfer: bool,
+    /// The sets before it, in their order: it starts after the families that
+    /// they tried.
+    follows: &'static [Set],
 }
 
 const TRANSFER: Set = Set {
     name: "transfer",
     report: "codenet.json",
     size: 200,
-    follows_transfer: false,
+    follows: &[],
 };
 const VALIDATION: Set = Set {
     name: "validation-codenet",
     report: "validation-codenet.json",
     size: 300,
-    follows_transfer: true,
+    follows: &[TRANSFER],
 };
+const PRACTICE: Set = Set {
+    name: "codenet-practice",
+    report: bench::PRACTICE_REPORT,
+    size: 600,
+    follows: &[TRANSFER, VALIDATION],
+};
+/// CodeNet's list of identical problems, a cluster per line.
+const CLUSTERS: &str = "derived/duplicates/identical_problem_clusters";
 /// Solutions tried per family, so that a problem whose solutions all fail
 /// costs a bounded time.
 const TRIES: usize = 10;
@@ -68,19 +89,29 @@ struct Program {
 fn main() -> ExitCode {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let flag = |arg: &PathBuf| arg.as_os_str().as_encoded_bytes().starts_with(b"-");
-    let (codenet, private, set) = match args.as_slice() {
-        [codenet, private] if !flag(codenet) && !flag(private) => (codenet, private, TRANSFER),
+    let (codenet, private, set, out) = match args.as_slice() {
+        [codenet, private] if !flag(codenet) && !flag(private) => {
+            (codenet, private, TRANSFER, None)
+        }
         [codenet, private, last]
             if !flag(codenet) && !flag(private) && last.as_os_str() == "--validation" =>
         {
-            (codenet, private, VALIDATION)
+            (codenet, private, VALIDATION, None)
+        }
+        [codenet, private, last, out]
+            if !flag(codenet)
+                && !flag(private)
+                && last.as_os_str() == "--practice"
+                && !flag(out) =>
+        {
+            (codenet, private, PRACTICE, Some(out.as_path()))
         }
         _ => {
             eprintln!("{USAGE}");
             return ExitCode::from(2);
         }
     };
-    match sample(codenet, private, set) {
+    match sample(codenet, private, set, out) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("{err}");
@@ -89,40 +120,81 @@ fn main() -> ExitCode {
     }
 }
 
-fn sample(codenet: &Path, private: &Path, set: Set) -> Result<(), String> {
+/// Samples `set`. A private set goes into `private`; one that may be read
+/// goes with its report to `out`, a directory of its own outside `private`.
+fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Result<(), String> {
     let size = set.size;
+    if let Some(out) = out {
+        outside(out, private)?;
+        // The solutions are built and run in a scratch directory.
+        apart(&std::env::temp_dir(), private)?;
+    }
     let seed = bench::mix(bench::seed(private)? ^ bench::fnv("codenet"));
     let families = families(codenet)?;
     let mut order: Vec<&String> = families.keys().collect();
     order.sort_by_key(|family| (bench::mix(seed ^ bench::fnv(family)), *family));
     let datasets = datasets(codenet)?;
-    // The second set starts where the transfer set stopped, which its report
-    // gives as a number of families. That is the same place only in the same
-    // order: the families of the transfer set's programs must all be among
-    // those skipped, and the last skipped must be one, since a transfer set of
-    // its full size stopped at its last program.
-    let mut skipped = 0;
-    if set.follows_transfer {
-        let transfer = transfer(private, families.len())?;
-        let before: BTreeSet<&str> = order
+    // A later set starts where the sets before it stopped, which their reports
+    // give as numbers of families. That is the same place only in the same
+    // order: the families of an earlier set's programs must all be among those
+    // it tried, it must have started where the set before it stopped, and the
+    // last family it tried must be one of them, since a set of its full size
+    // stopped at its last program. The archive must also still put each of
+    // its programs' problems into the family the program is named after: a
+    // problem that moved to a later family would be taken a second time.
+    let mut skipped: usize = 0;
+    let named = match set.follows {
+        [] => BTreeMap::new(),
+        _ => family_names(&read(&codenet.join(CLUSTERS))?)?,
+    };
+    for earlier in set.follows {
+        let report = earlier_set(private, *earlier, families.len())?;
+        let unfit = |what: &str| {
+            format!(
+                "{} {what}; the {} set is from another archive or seed",
+                private.join(earlier.report).display(),
+                earlier.name
+            )
+        };
+        // A set that may be read starts only after whole sets: a report that
+        // lost programs would end before the families of the programs it lost.
+        // Whole is the size the tool gives the set, with a family of its own
+        // for each program; what the report says its size is could be wrong
+        // with the rest.
+        if out.is_some()
+            && !(report.full
+                && report.sources.len() == earlier.size
+                && report.families.len() == earlier.size)
+        {
+            return Err(unfit("is not a whole set"));
+        }
+        let Some(end) = skipped
+            .checked_add(report.tried)
+            .filter(|end| *end <= order.len())
+        else {
+            return Err(unfit("tried more families than this archive has"));
+        };
+        let tried: BTreeSet<&str> = order[skipped..end]
             .iter()
-            .take(transfer.tried)
             .map(|family| family.as_str())
             .collect();
-        let last = transfer.tried.checked_sub(1).and_then(|at| order.get(at));
-        if !transfer
-            .families
-            .iter()
-            .all(|f| before.contains(f.as_str()))
-            || (transfer.full && !last.is_some_and(|last| transfer.families.contains(*last)))
+        let last = end.checked_sub(1).and_then(|at| order.get(at));
+        if report.skipped != skipped
+            || !report.families.iter().all(|f| tried.contains(f.as_str()))
+            || (report.full && !last.is_some_and(|last| report.families.contains(*last)))
         {
-            return Err(format!(
-                "{} does not fit the order of this archive's families; \
-                 the transfer set is from another archive or seed",
-                private.join(TRANSFER.report).display()
+            return Err(unfit("does not fit the order of this archive's families"));
+        }
+        if report
+            .sources
+            .iter()
+            .any(|(family, problem)| named.get(problem).unwrap_or(problem) != family)
+        {
+            return Err(unfit(
+                "names a program after another family than this archive puts its problem in",
             ));
         }
-        skipped = transfer.tried;
+        skipped = end;
     }
 
     let scratch = eval::Scratch::new("codenet")?;
@@ -158,17 +230,29 @@ fn sample(codenet: &Path, private: &Path, set: Set) -> Result<(), String> {
     if programs.is_empty() {
         return Err("no CodeNet program passed; check the excluded reasons".to_owned());
     }
-    // The transfer set is as large as the first families give; a second set
+    // The transfer set is as large as the first families give; a later set
     // that is smaller than its report says would be read as a whole one.
-    if set.follows_transfer && programs.len() < size {
+    if !set.follows.is_empty() && programs.len() < size {
         return Err(format!(
             "only {} of {size} programs in the families that follow; nothing was written",
             programs.len()
         ));
     }
 
-    let dir = private.join(set.name);
-    clear(&dir)?;
+    let dir = match out {
+        // Never an existing directory: what is there may be read already, and
+        // a private set must not be cleared by a wrong path.
+        Some(out) => {
+            std::fs::create_dir(out)
+                .map_err(|err| format!("cannot create {}: {err}", out.display()))?;
+            out.to_owned()
+        }
+        None => {
+            let dir = private.join(set.name);
+            clear(&dir)?;
+            dir
+        }
+    };
     write(&dir.join("NOTICE"), NOTICE)?;
     let mut groups: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_dataset: BTreeMap<&str, usize> = BTreeMap::new();
@@ -192,10 +276,15 @@ fn sample(codenet: &Path, private: &Path, set: Set) -> Result<(), String> {
         })).collect::<Vec<_>>(),
         "excluded": excluded,
     });
-    if set.follows_transfer {
+    if !set.follows.is_empty() {
         report["families_skipped"] = skipped.into();
     }
-    write(&private.join(set.report), &format!("{report:#}\n"))?;
+    let beside = if out.is_some() {
+        dir.as_path()
+    } else {
+        private
+    };
+    write(&beside.join(set.report), &format!("{report:#}\n"))?;
 
     println!(
         "{}: {} programs from {tried} of {} families",
@@ -203,9 +292,11 @@ fn sample(codenet: &Path, private: &Path, set: Set) -> Result<(), String> {
         programs.len(),
         families.len()
     );
-    if set.follows_transfer {
+    if !set.follows.is_empty() {
+        let names: Vec<&str> = set.follows.iter().map(|earlier| earlier.name).collect();
         println!(
-            "after the {skipped} families that the transfer set tried, which hold all its programs"
+            "after the {skipped} families that {} tried, which hold all their programs",
+            names.join(" and ")
         );
     }
     println!("excluded: {excluded:?}");
@@ -214,49 +305,102 @@ fn sample(codenet: &Path, private: &Path, set: Set) -> Result<(), String> {
     Ok(())
 }
 
-/// What the report of the transfer set says of it: how many families in the
-/// order it tried, and the families of its programs.
-struct Transfer {
+/// Stops unless `out` is a new directory outside `private`: a set that may be
+/// read is never written among the private sets or over an earlier one.
+fn outside(out: &Path, private: &Path) -> Result<(), String> {
+    if out.symlink_metadata().is_ok() {
+        return Err(format!(
+            "{} exists already; nothing was written",
+            out.display()
+        ));
+    }
+    match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => apart(parent, private),
+        _ => apart(Path::new("."), private),
+    }
+}
+
+/// Stops when the directory `dir`, as it is on disk, is the private directory
+/// or lies in it.
+fn apart(dir: &Path, private: &Path) -> Result<(), String> {
+    let real = |path: &Path| {
+        path.canonicalize()
+            .map_err(|err| format!("cannot resolve {}: {err}", path.display()))
+    };
+    if real(dir)?.starts_with(real(private)?) {
+        return Err(format!(
+            "{} lies in the private directory; nothing was written",
+            dir.display()
+        ));
+    }
+    Ok(())
+}
+
+/// What the report of an earlier set says of it: how many families in the
+/// order it skipped and tried, and the families of its programs.
+struct Earlier {
+    skipped: usize,
     tried: usize,
     /// Whether it has as many programs as it was to have.
     full: bool,
     families: BTreeSet<String>,
+    /// Each program's family, as its name gives it, and the problem its
+    /// solution was taken from.
+    sources: Vec<(String, String)>,
 }
 
-/// The transfer set of `private`, taken from an archive of `families`
-/// families. The second set starts where it stopped, which is the same place
+/// The set `earlier` of `private`, taken from an archive of `families`
+/// families. A later set starts where it stopped, which is the same place
 /// only in the same archive.
-fn transfer(private: &Path, families: usize) -> Result<Transfer, String> {
-    let path = private.join(TRANSFER.report);
+fn earlier_set(private: &Path, earlier: Set, families: usize) -> Result<Earlier, String> {
+    let path = private.join(earlier.report);
     let wrong = |what: &str| format!("{} {what}", path.display());
     let report: serde_json::Value =
         serde_json::from_str(&read(&path)?).map_err(|err| wrong(&format!("is no JSON: {err}")))?;
     if report["families"] != families {
-        return Err(wrong(
-            "counts other families than this archive has; the transfer set is from another one",
-        ));
+        return Err(wrong(&format!(
+            "counts other families than this archive has; the {} set is from another one",
+            earlier.name
+        )));
     }
-    let tried = report["families_tried"]
-        .as_u64()
-        .and_then(|tried| usize::try_from(tried).ok())
-        .ok_or_else(|| wrong("does not say how many families it tried"))?;
+    let count = |field: &str| {
+        report[field]
+            .as_u64()
+            .and_then(|count| usize::try_from(count).ok())
+    };
+    let tried =
+        count("families_tried").ok_or_else(|| wrong("does not say how many families it tried"))?;
+    // The transfer set is the first and says nothing of families before it.
+    let skipped = match earlier.follows {
+        [] => 0,
+        _ => count("families_skipped")
+            .ok_or_else(|| wrong("does not say how many families it skipped"))?,
+    };
     let programs = report["programs"]
         .as_array()
         .ok_or_else(|| wrong("lists no programs"))?;
-    let families = programs
+    let sources = programs
         .iter()
         .map(|program| {
             let name = program["name"]
                 .as_str()
                 .ok_or_else(|| wrong("has a program without a name"))?;
-            Ok(family_of(name).to_owned())
+            let problem = program["source"]
+                .as_str()
+                .and_then(|source| source.split_once('/'))
+                .map(|(problem, _)| problem)
+                .ok_or_else(|| wrong("has a program without a source"))?;
+            Ok((family_of(name).to_owned(), problem.to_owned()))
         })
-        .collect::<Result<_, String>>()?;
+        .collect::<Result<Vec<_>, String>>()?;
+    let families = sources.iter().map(|(family, _)| family.clone()).collect();
     let full = report["size"] == programs.len();
-    Ok(Transfer {
+    Ok(Earlier {
+        skipped,
         tried,
         full,
         families,
+        sources,
     })
 }
 
@@ -274,7 +418,7 @@ fn families(codenet: &Path) -> Result<BTreeMap<String, Vec<Solution>>, String> {
         .split_whitespace()
         .map(problem_id)
         .collect::<Result<_, _>>()?;
-    let clusters = read(&codenet.join("derived/duplicates/identical_problem_clusters"))?;
+    let clusters = read(&codenet.join(CLUSTERS))?;
     let family = family_names(&clusters)?;
     let mut families: BTreeMap<String, Vec<Solution>> = BTreeMap::new();
     for dir in eval::entries(&codenet.join("data"))? {
@@ -609,7 +753,7 @@ mod tests {
         std::fs::create_dir_all(private.join("transfer")).unwrap();
         std::fs::write(private.join("seed"), "1f\n").unwrap();
         std::fs::write(private.join("transfer/g1_cn_old.c"), "stale").unwrap();
-        sample(&tree, &private, TRANSFER).unwrap();
+        sample(&tree, &private, TRANSFER, None).unwrap();
 
         // p1 and p2 are one family, in which only p2's solution is right.
         // p3's sample is unverified and p4 has no accepted solution.
@@ -630,7 +774,7 @@ mod tests {
         assert_eq!(report["families"], 1);
         let first = read(&private.join("codenet.json")).unwrap();
         // The same seed writes the same set.
-        sample(&tree, &private, TRANSFER).unwrap();
+        sample(&tree, &private, TRANSFER, None).unwrap();
         assert_eq!(read(&private.join("codenet.json")).unwrap(), first);
     }
 
@@ -665,6 +809,22 @@ mod tests {
         programs.iter().map(name).collect()
     }
 
+    /// The three sets at sizes that a made-up archive of seven families holds.
+    const SMALL_TRANSFER: Set = Set {
+        size: 2,
+        ..TRANSFER
+    };
+    const SMALL_VALIDATION: Set = Set {
+        size: 2,
+        follows: &[SMALL_TRANSFER],
+        ..VALIDATION
+    };
+    const SMALL_PRACTICE: Set = Set {
+        size: 3,
+        follows: &[SMALL_TRANSFER, SMALL_VALIDATION],
+        ..PRACTICE
+    };
+
     /// Every file of a set, with what it holds.
     fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         let file = |path: &PathBuf| (file_name(path), read_bytes(path).unwrap());
@@ -689,25 +849,25 @@ mod tests {
         };
 
         // No transfer set to follow.
-        assert!(sample(&tree, &private, of(VALIDATION, 2)).is_err());
+        assert!(sample(&tree, &private, of(VALIDATION, 2), None).is_err());
         assert!(!private.join(VALIDATION.name).exists());
 
         // The five families with a program, in their order, as one set.
-        sample(&tree, &private, of(TRANSFER, 5)).unwrap();
+        sample(&tree, &private, of(TRANSFER, 5), None).unwrap();
         let order = listed(&private, TRANSFER.report);
         assert_eq!(order.len(), 5);
 
         // A transfer set that tried a family without a program, so that the
         // families it tried are more than its programs.
         let taken = 4;
-        sample(&tree, &private, of(TRANSFER, taken)).unwrap();
+        sample(&tree, &private, of(TRANSFER, taken), None).unwrap();
         assert_eq!(report(TRANSFER)["families_tried"], taken + 1);
         let rest = 5 - taken;
         let transfer = (
             files(&private.join(TRANSFER.name)),
             read(&private.join(TRANSFER.report)).unwrap(),
         );
-        sample(&tree, &private, of(VALIDATION, rest)).unwrap();
+        sample(&tree, &private, of(VALIDATION, rest), None).unwrap();
         assert_eq!(listed(&private, TRANSFER.report), order[..taken]);
         assert_eq!(listed(&private, VALIDATION.report), order[taken..]);
         assert_eq!(files(&private.join(TRANSFER.name)), transfer.0);
@@ -721,7 +881,7 @@ mod tests {
         assert_eq!(report(VALIDATION)["families_tried"], rest);
 
         // The families that follow hold no more programs than these.
-        let err = sample(&tree, &private, of(VALIDATION, rest + 1)).unwrap_err();
+        let err = sample(&tree, &private, of(VALIDATION, rest + 1), None).unwrap_err();
         assert!(err.contains(&format!("only {rest} of")), "{err}");
 
         // A transfer set that holds one of the families that follow, or that
@@ -732,15 +892,202 @@ mod tests {
         for other in [&moved, &longer] {
             assert_ne!(other, &transfer.1);
             std::fs::write(private.join(TRANSFER.report), other).unwrap();
-            let err = sample(&tree, &private, of(VALIDATION, rest)).unwrap_err();
+            let err = sample(&tree, &private, of(VALIDATION, rest), None).unwrap_err();
             assert!(err.contains("does not fit the order"), "{err}");
         }
         std::fs::write(private.join(TRANSFER.report), &transfer.1).unwrap();
 
         // In another archive the transfer set stopped at another family.
         problem(&tree, "p9", true);
-        let err = sample(&tree, &private, of(VALIDATION, rest)).unwrap_err();
+        let err = sample(&tree, &private, of(VALIDATION, rest), None).unwrap_err();
         assert!(err.contains("another one"), "{err}");
         assert_eq!(files(&private.join(VALIDATION.name)), validation);
+    }
+
+    #[test]
+    fn the_practice_set_follows_both_private_sets_and_writes_nothing_private() {
+        let scratch = eval::Scratch::new("codenet-practice-test").unwrap();
+        let (tree, private) = (scratch.join("codenet"), scratch.join("private"));
+        let out = scratch.join("practice");
+        codenet(&tree);
+        for name in ["p5", "p6", "p7", "p8", "p11", "p12"] {
+            problem(&tree, name, true);
+        }
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("seed"), "8\n").unwrap();
+        let of = |set: Set, size| Set { size, ..set };
+
+        // The seven families with a program, in their order, as one set.
+        sample(&tree, &private, of(TRANSFER, 7), None).unwrap();
+        let order = listed(&private, TRANSFER.report);
+        assert_eq!(order.len(), 7);
+
+        // No second validation set to follow.
+        sample(&tree, &private, SMALL_TRANSFER, None).unwrap();
+        assert!(sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).is_err());
+        assert!(!out.exists());
+
+        sample(&tree, &private, SMALL_VALIDATION, None).unwrap();
+        // Every file of the private directory, with what it holds.
+        let kept = || -> Vec<BTreeMap<String, Vec<u8>>> {
+            let sets = [TRANSFER.name, VALIDATION.name].map(|set| files(&private.join(set)));
+            let top: Vec<PathBuf> = eval::entries(&private)
+                .unwrap()
+                .into_iter()
+                .filter(|path| path.is_file())
+                .collect();
+            let top = top
+                .iter()
+                .map(|path| (file_name(path), read_bytes(path).unwrap()))
+                .collect();
+            sets.into_iter().chain([top]).collect()
+        };
+        let before = kept();
+        let entries = eval::entries(&private).unwrap().len();
+
+        // Not into the private directory, and not over a directory that is
+        // there, which may hold a set that was read or a private one.
+        let inside = private.join("practice");
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&inside)).unwrap_err();
+        assert!(err.contains("lies in the private directory"), "{err}");
+        let there = private.join(VALIDATION.name);
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&there)).unwrap_err();
+        assert!(err.contains("exists already"), "{err}");
+        std::fs::create_dir_all(&out).unwrap();
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
+        assert!(err.contains("exists already"), "{err}");
+        std::fs::remove_dir(&out).unwrap();
+
+        // More programs than the families that follow hold: nothing written.
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 4), Some(&out)).unwrap_err();
+        assert!(err.contains("only 3 of"), "{err}");
+        assert!(!out.exists());
+
+        // A second validation set that tried one family more would reach into
+        // the practice set's families, and one that skipped fewer than the
+        // transfer set tried would share families with it.
+        let validation = read(&private.join(VALIDATION.report)).unwrap();
+        let field = |name: &str| -> usize {
+            let report: serde_json::Value = serde_json::from_str(&validation).unwrap();
+            usize::try_from(report[name].as_u64().unwrap()).unwrap()
+        };
+        let with = |name: &str, value: usize| {
+            let old = format!("\"{name}\": {}", field(name));
+            let new = validation.replace(&old, &format!("\"{name}\": {value}"));
+            assert_ne!(new, validation);
+            new
+        };
+        let longer = with("families_tried", field("families_tried") + 1);
+        let earlier = with("families_skipped", field("families_skipped") - 1);
+        for other in [&longer, &earlier] {
+            std::fs::write(private.join(VALIDATION.report), other).unwrap();
+            let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
+            assert!(err.contains("does not fit the order"), "{err}");
+            assert!(!out.exists());
+        }
+        // A count that no archive holds, also one that would wrap around.
+        for count in [1000, usize::MAX - field("families_skipped") + 1, usize::MAX] {
+            std::fs::write(
+                private.join(VALIDATION.report),
+                with("families_tried", count),
+            )
+            .unwrap();
+            let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
+            assert!(err.contains("more families than this archive has"), "{err}");
+        }
+        // A report that lost its last program and one family: what it lists
+        // still fits, and the practice set would start at the lost family.
+        let mut short: serde_json::Value = serde_json::from_str(&validation).unwrap();
+        short["programs"].as_array_mut().unwrap().pop();
+        short["families_tried"] = (field("families_tried") - 1).into();
+        std::fs::write(private.join(VALIDATION.report), format!("{short:#}\n")).unwrap();
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
+        assert!(err.contains("is not a whole set"), "{err}");
+        // The same with a smaller size to match, and with the lost program's
+        // place taken by a second copy of the one before it.
+        let mut smaller = short.clone();
+        smaller["size"] = 1.into();
+        let mut doubled = short.clone();
+        let first = doubled["programs"][0].clone();
+        doubled["programs"].as_array_mut().unwrap().push(first);
+        // And a whole report that lists one of its programs a second time,
+        // with a size to match.
+        let mut longer: serde_json::Value = serde_json::from_str(&validation).unwrap();
+        let first = longer["programs"][0].clone();
+        longer["programs"].as_array_mut().unwrap().push(first);
+        longer["size"] = 3.into();
+        for other in [&smaller, &doubled, &longer] {
+            std::fs::write(private.join(VALIDATION.report), format!("{other:#}\n")).unwrap();
+            let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
+            assert!(err.contains("is not a whole set"), "{err}");
+        }
+        assert!(!out.exists());
+        std::fs::write(private.join(VALIDATION.report), &validation).unwrap();
+
+        // Scratch space in the private directory is refused as well.
+        std::fs::create_dir(private.join("tmp")).unwrap();
+        let err = apart(&private.join("tmp"), &private).unwrap_err();
+        assert!(err.contains("lies in the private directory"), "{err}");
+        std::fs::remove_dir(private.join("tmp")).unwrap();
+        assert!(apart(&scratch.join("codenet"), &private).is_ok());
+
+        sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap();
+        assert_eq!(listed(&private, TRANSFER.report), order[..2]);
+        assert_eq!(listed(&private, VALIDATION.report), order[2..4]);
+        assert_eq!(listed(&out, PRACTICE.report), order[4..]);
+        let practice = files(&out);
+        assert_eq!(
+            practice.len(),
+            2 + 2 * 3,
+            "a notice, the report, the programs"
+        );
+        for name in &order[4..] {
+            assert!(practice.contains_key(&format!("{name}.c")), "{name}");
+        }
+        let report: serde_json::Value =
+            serde_json::from_str(&read(&out.join(PRACTICE.report)).unwrap()).unwrap();
+        assert_eq!(
+            report["families_skipped"],
+            field("families_skipped") + field("families_tried")
+        );
+        // The private directory is as it was, file for file.
+        assert_eq!(kept(), before);
+        assert_eq!(eval::entries(&private).unwrap().len(), entries);
+    }
+
+    #[test]
+    fn a_problem_that_moved_to_a_later_family_is_not_taken_again() {
+        let scratch = eval::Scratch::new("codenet-drift-test").unwrap();
+        let (tree, private) = (scratch.join("codenet"), scratch.join("private"));
+        let out = scratch.join("practice");
+        codenet(&tree);
+        for name in ["p5", "p6", "p7", "p8", "p11", "p12"] {
+            problem(&tree, name, true);
+        }
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("seed"), "8\n").unwrap();
+        let of = |set: Set, size| Set { size, ..set };
+        sample(&tree, &private, of(TRANSFER, 7), None).unwrap();
+        let order = listed(&private, TRANSFER.report);
+        // Family p1 is the problems p1 and p2, and its program is p2's.
+        let at = |name: &str| order.iter().position(|program| program == name).unwrap();
+        let (first, later) = (at("g1_cn_p1"), at("g1_cn_p11"));
+        assert!(
+            first < 4 && later >= 4,
+            "the seed puts p1 early and p11 late"
+        );
+        sample(&tree, &private, SMALL_TRANSFER, None).unwrap();
+        sample(&tree, &private, SMALL_VALIDATION, None).unwrap();
+
+        // Another archive lists p2 as identical to p11, not to p1. The family
+        // names, their number and their order are as before, and p11's first
+        // solution in the seeded order may now be the private program.
+        let clusters = tree.join(CLUSTERS);
+        std::fs::write(&clusters, "p11,p2\n").unwrap();
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
+        assert!(err.contains("another family than this archive"), "{err}");
+        assert!(!out.exists());
+        std::fs::write(&clusters, "p1,p2\n").unwrap();
+        sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap();
     }
 }

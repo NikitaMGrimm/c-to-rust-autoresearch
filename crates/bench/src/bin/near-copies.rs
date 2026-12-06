@@ -6,6 +6,7 @@
 //! programs of a later private set that nearly repeat one of the pool's.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -17,7 +18,8 @@ const USAGE: &str = "usage: near-copies PRIVATE_DIR [SET [--read POOL_DIR]]\n\
      instead: the programs of SET that nearly repeat one in POOL_DIR, a pool\n\
      that was read before SET existed. With --pool it writes nothing there: it\n\
      deletes the programs in POOL_DIR that nearly repeat a private program or\n\
-     share a private program's name.";
+     share a private program's name, and takes them out of the report of a\n\
+     practice set from CodeNet.";
 /// Jaccard similarity of token 4-grams from which a private program counts as
 /// a near copy of its closest development program. The TRACTOR sets have no
 /// scores between 0.41 and 0.53.
@@ -161,7 +163,11 @@ fn clean(private: &Path, pool: &Path) -> Result<(), String> {
     }
     // A pool program's name may be a private one.
     let programs = shingled(&pool).map_err(|_| "cannot read a pool program".to_owned())?;
+    // Read before anything is deleted, so that a report that cannot be
+    // cleaned stops the run while the set is whole.
+    let report = practice_report(&pool)?;
     let (mut copies, mut named) = (0, 0);
+    let mut deleted = BTreeSet::new();
     for (name, shingles) in &programs {
         let copy = sets
             .iter()
@@ -170,6 +176,7 @@ fn clean(private: &Path, pool: &Path) -> Result<(), String> {
             continue;
         }
         *if copy { &mut copies } else { &mut named } += 1;
+        deleted.insert(name.as_str());
         // The program last, so that a failure leaves it with its files.
         for extension in [eval::FUZZ_EXTENSION, "json", "c"] {
             match std::fs::remove_file(pool.join(name).with_extension(extension)) {
@@ -183,11 +190,77 @@ fn clean(private: &Path, pool: &Path) -> Result<(), String> {
             }
         }
     }
+    if let Some(report) = report {
+        let left = programs
+            .keys()
+            .filter(|name| !deleted.contains(name.as_str()));
+        scrub(&pool, report, &left.map(String::as_str).collect())?;
+    }
     println!(
         "pool: deleted {copies} near-copies of private programs and {named} with a private name, of {} programs",
         programs.len()
     );
     Ok(())
+}
+
+/// The report that `codenet --practice` wrote into its set, if there is one.
+/// It must be a plain file of its own: through a link the cleaning would
+/// read, and write back, a report of the private directory.
+fn practice_report(pool: &Path) -> Result<Option<serde_json::Value>, String> {
+    use std::os::unix::fs::MetadataExt;
+    let path = pool.join(bench::PRACTICE_REPORT);
+    let unread = || "cannot read the practice set's report".to_owned();
+    let metadata = match path.symlink_metadata() {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(unread()),
+    };
+    if !metadata.file_type().is_file() || metadata.nlink() != 1 {
+        return Err("the practice set's report is no plain file of its own".to_owned());
+    }
+    let text = std::fs::read_to_string(&path).map_err(|_| unread())?;
+    let report: serde_json::Value = serde_json::from_str(&text).map_err(|_| unread())?;
+    if !report["programs"].is_array() {
+        return Err(unread());
+    }
+    Ok(Some(report))
+}
+
+/// Writes the practice set's report with only the programs that are `left`,
+/// and notes how many it had taken. The report names every program taken and
+/// its source; without this a reader of the set would learn which programs
+/// nearly repeat a private one. It goes by what is left, not by what this run
+/// deleted, so that a run after one that stopped early cleans up for both.
+fn scrub(pool: &Path, mut report: serde_json::Value, left: &BTreeSet<&str>) -> Result<(), String> {
+    let unwritten = |_| "cannot write the practice set's report".to_owned();
+    if let Some(programs) = report["programs"].as_array_mut() {
+        let taken = programs.len();
+        programs.retain(|program| {
+            program["name"]
+                .as_str()
+                .is_some_and(|name| left.contains(name))
+        });
+        if report.get("taken").is_none() {
+            report["taken"] = taken.into();
+        }
+    }
+    // In one step, so that a failure leaves the old report or the new one.
+    // The new one is written to a file that this run creates: a name that
+    // exists is passed over, since it could be a link to a private report or
+    // what a run that stopped left behind.
+    let mut number = 0u32;
+    let (new, mut file) = loop {
+        let new = pool.join(format!(".{}.new.{number}", bench::PRACTICE_REPORT));
+        match std::fs::File::create_new(&new) {
+            Ok(file) => break (new, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+            Err(err) => return Err(unwritten(err)),
+        }
+    };
+    file.write_all(format!("{report:#}\n").as_bytes())
+        .map_err(unwritten)?;
+    drop(file);
+    std::fs::rename(&new, pool.join(bench::PRACTICE_REPORT)).map_err(unwritten)
 }
 
 /// Both directories as they are on disk, where neither holds the other: a
@@ -318,13 +391,64 @@ mod tests {
         write(pool.join("g1_p_copy.json"), "{}");
         write(pool.join("g1_p_new.c"), other);
         write(pool.join("g1_other__r.c"), other);
+        let listed = |name: &str| serde_json::json!({"name": name, "source": "p1/s1"});
+        // g1_p_gone stands for a program that an earlier run deleted before
+        // it stopped: its files are gone and the report still names it.
+        let programs = ["g1_p_copy", "g1_p_new", "g1_other__r", "g1_p_gone"].map(listed);
+        let report = serde_json::json!({ "programs": programs });
+        write(pool.join(bench::PRACTICE_REPORT), &report.to_string());
+        // The names the new report would be written to first are taken, by
+        // links to a private file: it is written beside them.
+        let secret = private.join("codenet.json");
+        let private_report = serde_json::json!({ "programs": [listed("g1_secret")] }).to_string();
+        write(secret.clone(), &private_report);
+        let staged = |number: u32| pool.join(format!(".{}.new.{number}", bench::PRACTICE_REPORT));
+        std::os::unix::fs::symlink(&secret, staged(0)).unwrap();
+        std::fs::hard_link(&secret, staged(1)).unwrap();
         clean(&private, &pool).unwrap();
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), private_report);
+        assert!(staged(0).is_symlink() && staged(1).exists() && !staged(2).exists());
+        std::fs::remove_file(staged(0)).unwrap();
+        std::fs::remove_file(staged(1)).unwrap();
         let left: Vec<_> = eval::entries(&pool)
             .unwrap()
             .iter()
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(left, ["g1_p_new.c"]);
+        assert_eq!(left, [bench::PRACTICE_REPORT, "g1_p_new.c"]);
+        // The report no longer names what was deleted, and says how many
+        // programs there were.
+        let report: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(pool.join(bench::PRACTICE_REPORT)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["programs"], serde_json::json!([listed("g1_p_new")]));
+        assert_eq!(report["taken"], 4);
+        // A report that is a link, by name or by a second name for the same
+        // file, could be a private report: nothing is deleted or written.
+        let kept = std::fs::read(pool.join(bench::PRACTICE_REPORT)).unwrap();
+        write(pool.join("g1_p_copy.c"), program);
+        let linked = pool.join(bench::PRACTICE_REPORT);
+        for by_name in [true, false] {
+            std::fs::remove_file(&linked).unwrap();
+            if by_name {
+                std::os::unix::fs::symlink(&secret, &linked).unwrap();
+            } else {
+                std::fs::hard_link(&secret, &linked).unwrap();
+            }
+            let error = clean(&private, &pool).unwrap_err();
+            assert!(error.contains("no plain file of its own"), "{error}");
+            assert!(pool.join("g1_p_copy.c").exists());
+            assert!(
+                std::fs::read_to_string(&secret)
+                    .unwrap()
+                    .contains("g1_secret")
+            );
+        }
+        std::fs::remove_file(pool.join(bench::PRACTICE_REPORT)).unwrap();
+        std::fs::remove_file(&secret).unwrap();
+        std::fs::remove_file(pool.join("g1_p_copy.c")).unwrap();
+        std::fs::write(pool.join(bench::PRACTICE_REPORT), kept).unwrap();
         assert!(!private.join("near-copies.json").exists());
         assert!(clean(&scratch.join("nothing"), &pool).is_err());
 
