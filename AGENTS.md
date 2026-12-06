@@ -54,8 +54,10 @@ the right one, and deleting code is welcome. A new dependency needs a reason.
    live in a separate private repository on purpose, and seeing them
    invalidates the results. The TRACTOR corpus that `intake` fetches and the
    CodeNet archive that `codenet` reads contain them as well; open only
-   programs in `bench/dev`. Tools that read the private sets print names and
-   counts only, and so must your own commands.
+   programs in `bench/dev` and in a practice set that the bench tools wrote
+   outside the private directory and cleaned of near-copies. Tools that read
+   the private sets print names and counts only, and so must your own
+   commands.
 2. **Publishing private data.** This repository is public. Do not add
    credentials, private notes, thesis drafts, supervisor correspondence or
    anything from the private holdout repository. Keep unpublished benchmarks
