@@ -308,8 +308,12 @@ cargo run -p bench --bin near-copies -- PRIVATE_DIR --pool OUT_DIR
 The first command takes the families after those that both private sets
 tried, in the same seeded order and by the same rule, so a family of the
 archive that the private sets were taken from is in one of the three sets at
-most. It checks both sets' reports against that order and stops where one
-does not fit. It writes the programs and their report,
+most. That holds for the archive's list of identical problems as it was
+then: the tool sees that a private program's own problem has moved to
+another family, but not that another problem of its family has. It checks
+both sets' reports against that order and stops where one does not fit; it
+takes the reports as the tool wrote them and cannot tell one that was
+written by hand to fit. It writes the programs and their report,
 `codenet-practice.json`, to `OUT_DIR`, which must not exist and must lie
 outside the private directory, and writes nothing to the private directory.
 The second command deletes the programs that nearly repeat a private

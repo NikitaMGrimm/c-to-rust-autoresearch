@@ -6,6 +6,7 @@
 //! programs of a later private set that nearly repeat one of the pool's.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -244,8 +245,21 @@ fn scrub(pool: &Path, mut report: serde_json::Value, left: &BTreeSet<&str>) -> R
         }
     }
     // In one step, so that a failure leaves the old report or the new one.
-    let new = pool.join(format!(".{}.new", bench::PRACTICE_REPORT));
-    std::fs::write(&new, format!("{report:#}\n")).map_err(unwritten)?;
+    // The new one is written to a file that this run creates: a name that
+    // exists is passed over, since it could be a link to a private report or
+    // what a run that stopped left behind.
+    let mut number = 0u32;
+    let (new, mut file) = loop {
+        let new = pool.join(format!(".{}.new.{number}", bench::PRACTICE_REPORT));
+        match std::fs::File::create_new(&new) {
+            Ok(file) => break (new, file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => number += 1,
+            Err(err) => return Err(unwritten(err)),
+        }
+    };
+    file.write_all(format!("{report:#}\n").as_bytes())
+        .map_err(unwritten)?;
+    drop(file);
     std::fs::rename(&new, pool.join(bench::PRACTICE_REPORT)).map_err(unwritten)
 }
 
@@ -383,7 +397,19 @@ mod tests {
         let programs = ["g1_p_copy", "g1_p_new", "g1_other__r", "g1_p_gone"].map(listed);
         let report = serde_json::json!({ "programs": programs });
         write(pool.join(bench::PRACTICE_REPORT), &report.to_string());
+        // The names the new report would be written to first are taken, by
+        // links to a private file: it is written beside them.
+        let secret = private.join("codenet.json");
+        let private_report = serde_json::json!({ "programs": [listed("g1_secret")] }).to_string();
+        write(secret.clone(), &private_report);
+        let staged = |number: u32| pool.join(format!(".{}.new.{number}", bench::PRACTICE_REPORT));
+        std::os::unix::fs::symlink(&secret, staged(0)).unwrap();
+        std::fs::hard_link(&secret, staged(1)).unwrap();
         clean(&private, &pool).unwrap();
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), private_report);
+        assert!(staged(0).is_symlink() && staged(1).exists() && !staged(2).exists());
+        std::fs::remove_file(staged(0)).unwrap();
+        std::fs::remove_file(staged(1)).unwrap();
         let left: Vec<_> = eval::entries(&pool)
             .unwrap()
             .iter()
@@ -400,11 +426,6 @@ mod tests {
         assert_eq!(report["taken"], 4);
         // A report that is a link, by name or by a second name for the same
         // file, could be a private report: nothing is deleted or written.
-        let secret = private.join("codenet.json");
-        write(
-            secret.clone(),
-            &serde_json::json!({ "programs": [listed("g1_secret")] }).to_string(),
-        );
         let kept = std::fs::read(pool.join(bench::PRACTICE_REPORT)).unwrap();
         write(pool.join("g1_p_copy.c"), program);
         let linked = pool.join(bench::PRACTICE_REPORT);
