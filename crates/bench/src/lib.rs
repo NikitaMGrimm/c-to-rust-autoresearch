@@ -21,6 +21,10 @@ pub fn sets(private: &Path) -> [(&'static str, PathBuf); 3] {
 /// wrote it: the transfer set and the second validation set.
 pub const CODENET_SETS: [&str; 2] = ["transfer", "validation-codenet"];
 
+/// The report that `codenet --practice` writes into its practice set. It names
+/// every program taken, so `near-copies --pool` takes out those it deletes.
+pub const PRACTICE_REPORT: &str = "codenet-practice.json";
+
 /// The comment that starts the `main` intake writes for a library test case.
 /// The rest of the file is that `main`, which is not TRACTOR's code.
 pub const GENERATED_MAIN: &str =

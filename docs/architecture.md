@@ -122,7 +122,7 @@ inside this one when the agent runs `eval`.
 TRACTOR corpus ──intake──> bench/dev            (public)
                       └──> validation, held-out (private)
 Project CodeNet ──codenet──> transfer, validation-codenet (private)
-                      └──> a practice set outside PRIVATE_DIR (read by a driver)
+                      └──near-copies --pool──> a practice set outside PRIVATE_DIR (read by a driver)
 TRACTOR sets ──variants──> PRIVATE_DIR/variants/SET
 each set ──fuzz──────> NAME.fuzz.json next to each program
 private sets ──near-copies──> PRIVATE_DIR/near-copies.json

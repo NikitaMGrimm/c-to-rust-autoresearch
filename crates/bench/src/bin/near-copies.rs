@@ -17,7 +17,8 @@ const USAGE: &str = "usage: near-copies PRIVATE_DIR [SET [--read POOL_DIR]]\n\
      instead: the programs of SET that nearly repeat one in POOL_DIR, a pool\n\
      that was read before SET existed. With --pool it writes nothing there: it\n\
      deletes the programs in POOL_DIR that nearly repeat a private program or\n\
-     share a private program's name.";
+     share a private program's name, and takes them out of the report of a\n\
+     practice set from CodeNet.";
 /// Jaccard similarity of token 4-grams from which a private program counts as
 /// a near copy of its closest development program. The TRACTOR sets have no
 /// scores between 0.41 and 0.53.
@@ -162,6 +163,7 @@ fn clean(private: &Path, pool: &Path) -> Result<(), String> {
     // A pool program's name may be a private one.
     let programs = shingled(&pool).map_err(|_| "cannot read a pool program".to_owned())?;
     let (mut copies, mut named) = (0, 0);
+    let mut deleted = BTreeSet::new();
     for (name, shingles) in &programs {
         let copy = sets
             .iter()
@@ -170,6 +172,7 @@ fn clean(private: &Path, pool: &Path) -> Result<(), String> {
             continue;
         }
         *if copy { &mut copies } else { &mut named } += 1;
+        deleted.insert(name.as_str());
         // The program last, so that a failure leaves it with its files.
         for extension in [eval::FUZZ_EXTENSION, "json", "c"] {
             match std::fs::remove_file(pool.join(name).with_extension(extension)) {
@@ -183,11 +186,39 @@ fn clean(private: &Path, pool: &Path) -> Result<(), String> {
             }
         }
     }
+    scrub(&pool, &deleted)?;
     println!(
         "pool: deleted {copies} near-copies of private programs and {named} with a private name, of {} programs",
         programs.len()
     );
     Ok(())
+}
+
+/// Takes the deleted programs out of the report that `codenet --practice`
+/// wrote into its set, which names every program it took and its source, and
+/// notes how many were taken. Without that a reader of the set would learn
+/// which programs nearly repeat a private one.
+fn scrub(pool: &Path, deleted: &BTreeSet<&str>) -> Result<(), String> {
+    let path = pool.join(bench::PRACTICE_REPORT);
+    if !path.is_file() {
+        return Ok(());
+    }
+    let failed = |what: &str| format!("cannot {what} the practice set's report");
+    let text = std::fs::read_to_string(&path).map_err(|_| failed("read"))?;
+    let mut report: serde_json::Value = serde_json::from_str(&text).map_err(|_| failed("read"))?;
+    let programs = report["programs"]
+        .as_array_mut()
+        .ok_or_else(|| failed("read"))?;
+    let taken = programs.len();
+    programs.retain(|program| {
+        program["name"]
+            .as_str()
+            .is_some_and(|name| !deleted.contains(name))
+    });
+    if report.get("taken").is_none() {
+        report["taken"] = taken.into();
+    }
+    std::fs::write(&path, format!("{report:#}\n")).map_err(|_| failed("write"))
 }
 
 /// Both directories as they are on disk, where neither holds the other: a
@@ -318,13 +349,25 @@ mod tests {
         write(pool.join("g1_p_copy.json"), "{}");
         write(pool.join("g1_p_new.c"), other);
         write(pool.join("g1_other__r.c"), other);
+        let listed = |name: &str| serde_json::json!({"name": name, "source": "p1/s1"});
+        let programs = ["g1_p_copy", "g1_p_new", "g1_other__r"].map(listed);
+        let report = serde_json::json!({ "programs": programs });
+        write(pool.join(bench::PRACTICE_REPORT), &report.to_string());
         clean(&private, &pool).unwrap();
         let left: Vec<_> = eval::entries(&pool)
             .unwrap()
             .iter()
             .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(left, ["g1_p_new.c"]);
+        assert_eq!(left, [bench::PRACTICE_REPORT, "g1_p_new.c"]);
+        // The report no longer names what was deleted, and says how many
+        // programs there were.
+        let report: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(pool.join(bench::PRACTICE_REPORT)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(report["programs"], serde_json::json!([listed("g1_p_new")]));
+        assert_eq!(report["taken"], 3);
         assert!(!private.join("near-copies.json").exists());
         assert!(clean(&scratch.join("nothing"), &pool).is_err());
 

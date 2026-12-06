@@ -312,15 +312,19 @@ and stops where one does not fit. It writes the programs and their report,
 `codenet-practice.json`, to `OUT_DIR`, which must not exist and must lie
 outside the private directory, and writes nothing to the private directory.
 The second command deletes the programs that nearly repeat a private
-program, before anyone reads the set; it needs the sealed sets open and
-prints two counts. The deleted programs were then taken out of the report by
-hand, so that nothing says which they were; the report keeps how many were
-taken as `taken`.
+program and takes them out of the report, so that nothing says which they
+were; it needs the sealed sets open and prints two counts. Nobody reads
+`OUT_DIR` before it has run.
+
+The tool also stops when an earlier set's report is not that of a whole
+set, counts more families than the archive has, or names a program after
+another family than the archive now puts its problem in.
 
 600 programs came from the 639 families after the 519 of the private sets;
 40 of them nearly repeat a private program and were deleted, so the set
-holds 560. 1,706 of CodeNet's 2,864 families with a verified sample are in
-no set.
+holds 560. 1,706 of CodeNet's 2,864 families with a verified sample were
+never tried. This set was built before `near-copies` took the deleted
+programs out of the report itself; a separate step did the same then.
 
 | Left out | Count |
 |---|---:|

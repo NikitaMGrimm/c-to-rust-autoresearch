@@ -24,10 +24,11 @@ const USAGE: &str = "usage: codenet CODENET_DIR PRIVATE_DIR [--validation | --pr
      it writes PRIVATE_DIR/validation-codenet and\n\
      PRIVATE_DIR/validation-codenet.json instead, from the families after those\n\
      that the transfer set tried, and leaves the transfer set as it is. With\n\
-     --practice it writes a set that may be read, with its report\n\
-     codenet-practice.json, to OUT_DIR, which must not exist and must lie\n\
-     outside PRIVATE_DIR, from the families after those that both private sets\n\
-     tried, and writes nothing to PRIVATE_DIR.";
+     --practice it writes a practice set, with its report codenet-practice.json,\n\
+     to OUT_DIR, which must not exist and must lie outside PRIVATE_DIR, from the\n\
+     families after those that both private sets tried, and writes nothing to\n\
+     PRIVATE_DIR. Nobody reads OUT_DIR before `near-copies PRIVATE_DIR --pool\n\
+     OUT_DIR` has deleted its near-copies of private programs.";
 
 /// One of the sets: its directory, the report of it and its number of
 /// programs. The private sets lie in the private directory with their reports
@@ -57,10 +58,12 @@ const VALIDATION: Set = Set {
 };
 const PRACTICE: Set = Set {
     name: "codenet-practice",
-    report: "codenet-practice.json",
+    report: bench::PRACTICE_REPORT,
     size: 600,
     follows: &[TRANSFER, VALIDATION],
 };
+/// CodeNet's list of identical problems, a cluster per line.
+const CLUSTERS: &str = "derived/duplicates/identical_problem_clusters";
 /// Solutions tried per family, so that a problem whose solutions all fail
 /// costs a bounded time.
 const TRIES: usize = 10;
@@ -123,6 +126,8 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
     let size = set.size;
     if let Some(out) = out {
         outside(out, private)?;
+        // The solutions are built and run in a scratch directory.
+        apart(&std::env::temp_dir(), private)?;
     }
     let seed = bench::mix(bench::seed(private)? ^ bench::fnv("codenet"));
     let families = families(codenet)?;
@@ -134,31 +139,55 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
     // order: the families of an earlier set's programs must all be among those
     // it tried, it must have started where the set before it stopped, and the
     // last family it tried must be one of them, since a set of its full size
-    // stopped at its last program.
-    let mut skipped = 0;
+    // stopped at its last program. The archive must also still put each of
+    // its programs' problems into the family the program is named after: a
+    // problem that moved to a later family would be taken a second time.
+    let mut skipped: usize = 0;
+    let named = match set.follows {
+        [] => BTreeMap::new(),
+        _ => family_names(&read(&codenet.join(CLUSTERS))?)?,
+    };
     for earlier in set.follows {
         let report = earlier_set(private, *earlier, families.len())?;
-        let tried: BTreeSet<&str> = order
+        let unfit = |what: &str| {
+            format!(
+                "{} {what}; the {} set is from another archive or seed",
+                private.join(earlier.report).display(),
+                earlier.name
+            )
+        };
+        // A set that may be read starts only after whole sets: a report that
+        // lost programs would end before the families of the programs it lost.
+        if out.is_some() && !report.full {
+            return Err(unfit("is not a whole set"));
+        }
+        let Some(end) = skipped
+            .checked_add(report.tried)
+            .filter(|end| *end <= order.len())
+        else {
+            return Err(unfit("tried more families than this archive has"));
+        };
+        let tried: BTreeSet<&str> = order[skipped..end]
             .iter()
-            .skip(skipped)
-            .take(report.tried)
             .map(|family| family.as_str())
             .collect();
-        let last = (skipped + report.tried)
-            .checked_sub(1)
-            .and_then(|at| order.get(at));
+        let last = end.checked_sub(1).and_then(|at| order.get(at));
         if report.skipped != skipped
             || !report.families.iter().all(|f| tried.contains(f.as_str()))
             || (report.full && !last.is_some_and(|last| report.families.contains(*last)))
         {
-            return Err(format!(
-                "{} does not fit the order of this archive's families; \
-                 the {} set is from another archive or seed",
-                private.join(earlier.report).display(),
-                earlier.name
+            return Err(unfit("does not fit the order of this archive's families"));
+        }
+        if report
+            .sources
+            .iter()
+            .any(|(family, problem)| named.get(problem).unwrap_or(problem) != family)
+        {
+            return Err(unfit(
+                "names a program after another family than this archive puts its problem in",
             ));
         }
-        skipped += report.tried;
+        skipped = end;
     }
 
     let scratch = eval::Scratch::new("codenet")?;
@@ -278,18 +307,23 @@ fn outside(out: &Path, private: &Path) -> Result<(), String> {
             out.display()
         ));
     }
+    match out.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => apart(parent, private),
+        _ => apart(Path::new("."), private),
+    }
+}
+
+/// Stops when the directory `dir`, as it is on disk, is the private directory
+/// or lies in it.
+fn apart(dir: &Path, private: &Path) -> Result<(), String> {
     let real = |path: &Path| {
         path.canonicalize()
             .map_err(|err| format!("cannot resolve {}: {err}", path.display()))
     };
-    let parent = match out.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => real(parent)?,
-        _ => real(Path::new("."))?,
-    };
-    if parent.starts_with(real(private)?) {
+    if real(dir)?.starts_with(real(private)?) {
         return Err(format!(
             "{} lies in the private directory; nothing was written",
-            out.display()
+            dir.display()
         ));
     }
     Ok(())
@@ -303,6 +337,9 @@ struct Earlier {
     /// Whether it has as many programs as it was to have.
     full: bool,
     families: BTreeSet<String>,
+    /// Each program's family, as its name gives it, and the problem its
+    /// solution was taken from.
+    sources: Vec<(String, String)>,
 }
 
 /// The set `earlier` of `private`, taken from an archive of `families`
@@ -335,21 +372,28 @@ fn earlier_set(private: &Path, earlier: Set, families: usize) -> Result<Earlier,
     let programs = report["programs"]
         .as_array()
         .ok_or_else(|| wrong("lists no programs"))?;
-    let families = programs
+    let sources = programs
         .iter()
         .map(|program| {
             let name = program["name"]
                 .as_str()
                 .ok_or_else(|| wrong("has a program without a name"))?;
-            Ok(family_of(name).to_owned())
+            let problem = program["source"]
+                .as_str()
+                .and_then(|source| source.split_once('/'))
+                .map(|(problem, _)| problem)
+                .ok_or_else(|| wrong("has a program without a source"))?;
+            Ok((family_of(name).to_owned(), problem.to_owned()))
         })
-        .collect::<Result<_, String>>()?;
+        .collect::<Result<Vec<_>, String>>()?;
+    let families = sources.iter().map(|(family, _)| family.clone()).collect();
     let full = report["size"] == programs.len();
     Ok(Earlier {
         skipped,
         tried,
         full,
         families,
+        sources,
     })
 }
 
@@ -367,7 +411,7 @@ fn families(codenet: &Path) -> Result<BTreeMap<String, Vec<Solution>>, String> {
         .split_whitespace()
         .map(problem_id)
         .collect::<Result<_, _>>()?;
-    let clusters = read(&codenet.join("derived/duplicates/identical_problem_clusters"))?;
+    let clusters = read(&codenet.join(CLUSTERS))?;
     let family = family_names(&clusters)?;
     let mut families: BTreeMap<String, Vec<Solution>> = BTreeMap::new();
     for dir in eval::entries(&codenet.join("data"))? {
@@ -918,7 +962,33 @@ mod tests {
             assert!(err.contains("does not fit the order"), "{err}");
             assert!(!out.exists());
         }
+        // A count that no archive holds, also one that would wrap around.
+        for count in [1000, usize::MAX - field("families_skipped") + 1, usize::MAX] {
+            std::fs::write(
+                private.join(VALIDATION.report),
+                with("families_tried", count),
+            )
+            .unwrap();
+            let err = sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap_err();
+            assert!(err.contains("more families than this archive has"), "{err}");
+        }
+        // A report that lost its last program and one family: what it lists
+        // still fits, and the practice set would start at the lost family.
+        let mut short: serde_json::Value = serde_json::from_str(&validation).unwrap();
+        short["programs"].as_array_mut().unwrap().pop();
+        short["families_tried"] = (field("families_tried") - 1).into();
+        std::fs::write(private.join(VALIDATION.report), format!("{short:#}\n")).unwrap();
+        let err = sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap_err();
+        assert!(err.contains("is not a whole set"), "{err}");
+        assert!(!out.exists());
         std::fs::write(private.join(VALIDATION.report), &validation).unwrap();
+
+        // Scratch space in the private directory is refused as well.
+        std::fs::create_dir(private.join("tmp")).unwrap();
+        let err = apart(&private.join("tmp"), &private).unwrap_err();
+        assert!(err.contains("lies in the private directory"), "{err}");
+        std::fs::remove_dir(private.join("tmp")).unwrap();
+        assert!(apart(&scratch.join("codenet"), &private).is_ok());
 
         sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap();
         assert_eq!(listed(&private, TRANSFER.report), order[..2]);
@@ -942,5 +1012,41 @@ mod tests {
         // The private directory is as it was, file for file.
         assert_eq!(kept(), before);
         assert_eq!(eval::entries(&private).unwrap().len(), entries);
+    }
+
+    #[test]
+    fn a_problem_that_moved_to_a_later_family_is_not_taken_again() {
+        let scratch = eval::Scratch::new("codenet-drift-test").unwrap();
+        let (tree, private) = (scratch.join("codenet"), scratch.join("private"));
+        let out = scratch.join("practice");
+        codenet(&tree);
+        for name in ["p5", "p6", "p7", "p8", "p11", "p12"] {
+            problem(&tree, name, true);
+        }
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("seed"), "8\n").unwrap();
+        let of = |set: Set, size| Set { size, ..set };
+        sample(&tree, &private, of(TRANSFER, 7), None).unwrap();
+        let order = listed(&private, TRANSFER.report);
+        // Family p1 is the problems p1 and p2, and its program is p2's.
+        let at = |name: &str| order.iter().position(|program| program == name).unwrap();
+        let (first, later) = (at("g1_cn_p1"), at("g1_cn_p11"));
+        assert!(
+            first < 4 && later >= 4,
+            "the seed puts p1 early and p11 late"
+        );
+        sample(&tree, &private, of(TRANSFER, 2), None).unwrap();
+        sample(&tree, &private, of(VALIDATION, 2), None).unwrap();
+
+        // Another archive lists p2 as identical to p11, not to p1. The family
+        // names, their number and their order are as before, and p11's first
+        // solution in the seeded order may now be the private program.
+        let clusters = tree.join(CLUSTERS);
+        std::fs::write(&clusters, "p11,p2\n").unwrap();
+        let err = sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap_err();
+        assert!(err.contains("another family than this archive"), "{err}");
+        assert!(!out.exists());
+        std::fs::write(&clusters, "p1,p2\n").unwrap();
+        sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap();
     }
 }
