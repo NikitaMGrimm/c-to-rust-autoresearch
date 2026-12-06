@@ -313,7 +313,9 @@ and stops where one does not fit. It writes the programs and their report,
 outside the private directory, and writes nothing to the private directory.
 The second command deletes the programs that nearly repeat a private
 program, before anyone reads the set; it needs the sealed sets open and
-prints two counts.
+prints two counts. The deleted programs were then taken out of the report by
+hand, so that nothing says which they were; the report keeps how many were
+taken as `taken`.
 
 600 programs came from the 639 families after the 519 of the private sets;
 40 of them nearly repeat a private program and were deleted, so the set
