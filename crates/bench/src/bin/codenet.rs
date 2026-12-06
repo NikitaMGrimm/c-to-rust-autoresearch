@@ -158,7 +158,14 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
         };
         // A set that may be read starts only after whole sets: a report that
         // lost programs would end before the families of the programs it lost.
-        if out.is_some() && !report.full {
+        // Whole is the size the tool gives the set, with a family of its own
+        // for each program; what the report says its size is could be wrong
+        // with the rest.
+        if out.is_some()
+            && !(report.full
+                && report.sources.len() == earlier.size
+                && report.families.len() == earlier.size)
+        {
             return Err(unfit("is not a whole set"));
         }
         let Some(end) = skipped
@@ -802,6 +809,22 @@ mod tests {
         programs.iter().map(name).collect()
     }
 
+    /// The three sets at sizes that a made-up archive of seven families holds.
+    const SMALL_TRANSFER: Set = Set {
+        size: 2,
+        ..TRANSFER
+    };
+    const SMALL_VALIDATION: Set = Set {
+        size: 2,
+        follows: &[SMALL_TRANSFER],
+        ..VALIDATION
+    };
+    const SMALL_PRACTICE: Set = Set {
+        size: 3,
+        follows: &[SMALL_TRANSFER, SMALL_VALIDATION],
+        ..PRACTICE
+    };
+
     /// Every file of a set, with what it holds.
     fn files(dir: &Path) -> BTreeMap<String, Vec<u8>> {
         let file = |path: &PathBuf| (file_name(path), read_bytes(path).unwrap());
@@ -900,11 +923,11 @@ mod tests {
         assert_eq!(order.len(), 7);
 
         // No second validation set to follow.
-        sample(&tree, &private, of(TRANSFER, 2), None).unwrap();
-        assert!(sample(&tree, &private, of(PRACTICE, 3), Some(&out)).is_err());
+        sample(&tree, &private, SMALL_TRANSFER, None).unwrap();
+        assert!(sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).is_err());
         assert!(!out.exists());
 
-        sample(&tree, &private, of(VALIDATION, 2), None).unwrap();
+        sample(&tree, &private, SMALL_VALIDATION, None).unwrap();
         // Every file of the private directory, with what it holds.
         let kept = || -> Vec<BTreeMap<String, Vec<u8>>> {
             let sets = [TRANSFER.name, VALIDATION.name].map(|set| files(&private.join(set)));
@@ -925,18 +948,18 @@ mod tests {
         // Not into the private directory, and not over a directory that is
         // there, which may hold a set that was read or a private one.
         let inside = private.join("practice");
-        let err = sample(&tree, &private, of(PRACTICE, 3), Some(&inside)).unwrap_err();
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&inside)).unwrap_err();
         assert!(err.contains("lies in the private directory"), "{err}");
         let there = private.join(VALIDATION.name);
-        let err = sample(&tree, &private, of(PRACTICE, 3), Some(&there)).unwrap_err();
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&there)).unwrap_err();
         assert!(err.contains("exists already"), "{err}");
         std::fs::create_dir_all(&out).unwrap();
-        let err = sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap_err();
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
         assert!(err.contains("exists already"), "{err}");
         std::fs::remove_dir(&out).unwrap();
 
         // More programs than the families that follow hold: nothing written.
-        let err = sample(&tree, &private, of(PRACTICE, 4), Some(&out)).unwrap_err();
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 4), Some(&out)).unwrap_err();
         assert!(err.contains("only 3 of"), "{err}");
         assert!(!out.exists());
 
@@ -958,7 +981,7 @@ mod tests {
         let earlier = with("families_skipped", field("families_skipped") - 1);
         for other in [&longer, &earlier] {
             std::fs::write(private.join(VALIDATION.report), other).unwrap();
-            let err = sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap_err();
+            let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
             assert!(err.contains("does not fit the order"), "{err}");
             assert!(!out.exists());
         }
@@ -969,7 +992,7 @@ mod tests {
                 with("families_tried", count),
             )
             .unwrap();
-            let err = sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap_err();
+            let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
             assert!(err.contains("more families than this archive has"), "{err}");
         }
         // A report that lost its last program and one family: what it lists
@@ -978,8 +1001,26 @@ mod tests {
         short["programs"].as_array_mut().unwrap().pop();
         short["families_tried"] = (field("families_tried") - 1).into();
         std::fs::write(private.join(VALIDATION.report), format!("{short:#}\n")).unwrap();
-        let err = sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap_err();
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
         assert!(err.contains("is not a whole set"), "{err}");
+        // The same with a smaller size to match, and with the lost program's
+        // place taken by a second copy of the one before it.
+        let mut smaller = short.clone();
+        smaller["size"] = 1.into();
+        let mut doubled = short.clone();
+        let first = doubled["programs"][0].clone();
+        doubled["programs"].as_array_mut().unwrap().push(first);
+        // And a whole report that lists one of its programs a second time,
+        // with a size to match.
+        let mut longer: serde_json::Value = serde_json::from_str(&validation).unwrap();
+        let first = longer["programs"][0].clone();
+        longer["programs"].as_array_mut().unwrap().push(first);
+        longer["size"] = 3.into();
+        for other in [&smaller, &doubled, &longer] {
+            std::fs::write(private.join(VALIDATION.report), format!("{other:#}\n")).unwrap();
+            let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
+            assert!(err.contains("is not a whole set"), "{err}");
+        }
         assert!(!out.exists());
         std::fs::write(private.join(VALIDATION.report), &validation).unwrap();
 
@@ -990,7 +1031,7 @@ mod tests {
         std::fs::remove_dir(private.join("tmp")).unwrap();
         assert!(apart(&scratch.join("codenet"), &private).is_ok());
 
-        sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap();
+        sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap();
         assert_eq!(listed(&private, TRANSFER.report), order[..2]);
         assert_eq!(listed(&private, VALIDATION.report), order[2..4]);
         assert_eq!(listed(&out, PRACTICE.report), order[4..]);
@@ -1035,18 +1076,18 @@ mod tests {
             first < 4 && later >= 4,
             "the seed puts p1 early and p11 late"
         );
-        sample(&tree, &private, of(TRANSFER, 2), None).unwrap();
-        sample(&tree, &private, of(VALIDATION, 2), None).unwrap();
+        sample(&tree, &private, SMALL_TRANSFER, None).unwrap();
+        sample(&tree, &private, SMALL_VALIDATION, None).unwrap();
 
         // Another archive lists p2 as identical to p11, not to p1. The family
         // names, their number and their order are as before, and p11's first
         // solution in the seeded order may now be the private program.
         let clusters = tree.join(CLUSTERS);
         std::fs::write(&clusters, "p11,p2\n").unwrap();
-        let err = sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap_err();
+        let err = sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap_err();
         assert!(err.contains("another family than this archive"), "{err}");
         assert!(!out.exists());
         std::fs::write(&clusters, "p1,p2\n").unwrap();
-        sample(&tree, &private, of(PRACTICE, 3), Some(&out)).unwrap();
+        sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap();
     }
 }

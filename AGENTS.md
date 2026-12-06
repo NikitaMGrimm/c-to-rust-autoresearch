@@ -56,7 +56,8 @@ the right one, and deleting code is welcome. A new dependency needs a reason.
    invalidates the results. The TRACTOR corpus that `intake` fetches and the
    CodeNet archive that `codenet` reads contain them as well; open only
    programs in `bench/dev`, and those of a practice set only where the
-   owner named its directory and `near-copies --pool` has run on it. Tools
+   owner named its directory and `near-copies --pool` has ended on it
+   without an error. Tools
    that read the private sets print names and counts only, and so must your
    own commands.
 2. **Publishing private data.** This repository is public. Do not add
