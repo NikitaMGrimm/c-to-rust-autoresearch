@@ -357,8 +357,11 @@ that both private sets tried and then those that each earlier practice set
 tried. An `EARLIER_DIR` must lie outside the private directory and its
 report must be a plain file of its own, not a link, which could lead to a
 report of the private directory. `OUT_DIR` and the scratch directory must
-not lie in an `EARLIER_DIR`, which a driver may read already. The private
-sets' reports are checked as above. An earlier practice set's report has
+not lie in an `EARLIER_DIR`, which a driver may read already. The tool
+checks these paths first and uses them afterwards, and nothing stops
+another process from replacing a directory or a report in between: run it
+while no agent, gate or replay runs. The private sets' reports are checked
+as above. An earlier practice set's report has
 lost its near-copies of private programs, maybe the program of the last
 family it tried, so it is checked only for what it still says: it counts the
 archive's families, it starts where the set before it stopped, it tried at
