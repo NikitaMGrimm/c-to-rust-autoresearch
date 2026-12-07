@@ -117,6 +117,8 @@ fn main() -> ExitCode {
 /// practice set, or `None` for a usage error.
 fn parse(args: &[PathBuf]) -> Option<(&Path, &Path, Set, Option<&Path>)> {
     let flag = |arg: &PathBuf| arg.as_os_str().as_encoded_bytes().starts_with(b"-");
+    // An empty directory would be the current one.
+    let dir = |arg: &PathBuf| !arg.as_os_str().is_empty() && !flag(arg);
     match args {
         [codenet, private] if !flag(codenet) && !flag(private) => {
             Some((codenet, private, TRANSFER, None))
@@ -130,11 +132,11 @@ fn parse(args: &[PathBuf]) -> Option<(&Path, &Path, Set, Option<&Path>)> {
             if !flag(codenet)
                 && !flag(private)
                 && last.as_os_str() == "--practice"
-                && !flag(out)
+                && dir(out)
                 && after.len() % 2 == 0
                 && after
                     .chunks(2)
-                    .all(|pair| pair[0].as_os_str() == "--after" && !flag(&pair[1])) =>
+                    .all(|pair| pair[0].as_os_str() == "--after" && dir(&pair[1])) =>
         {
             // The set lasts as long as the run.
             let after = after.chunks(2).map(|pair| pair[1].clone()).collect();
@@ -152,13 +154,15 @@ fn parse(args: &[PathBuf]) -> Option<(&Path, &Path, Set, Option<&Path>)> {
 /// goes with its report to `out`, a directory of its own outside `private`.
 fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Result<(), String> {
     let size = set.size;
+    for dir in set.after {
+        apart(dir, private)?;
+    }
     if let Some(out) = out {
         outside(out, private)?;
         // The solutions are built and run in a scratch directory.
-        apart(&std::env::temp_dir(), private)?;
-    }
-    for dir in set.after {
-        apart(dir, private)?;
+        let temp = std::env::temp_dir();
+        apart(&temp, private)?;
+        clear_of(out, &temp, set.after)?;
     }
     let seed = bench::mix(bench::seed(private)? ^ bench::fnv("codenet"));
     let families = families(codenet)?;
@@ -188,10 +192,12 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
         .map(|dir| (PRACTICE, dir.join(PRACTICE.report), true));
     let mut private_end = 0;
     for (earlier, path, practice) in private_reports.chain(practice_reports) {
-        if practice {
-            plain_file(&path)?;
-        }
-        let report = earlier_set(&path, earlier, families.len())?;
+        let text = if practice {
+            read_plain(&path)?
+        } else {
+            read(&path)?
+        };
+        let report = earlier_set(&path, &text, earlier, families.len())?;
         let unfit = |what: &str| {
             format!(
                 "{} {what}; the {} set is from another archive or seed",
@@ -206,9 +212,16 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
         // could be wrong with the rest. An earlier practice set has lost its
         // near-copies of private programs, maybe the one of its last family,
         // so it is held only to what it still says. That is enough: a wrong
-        // count there could only make this set overlap one that may be read
-        // anyway, and `near-copies --pool` cleans this set against the private
-        // sets before anyone reads it.
+        // count there cannot reach a private set. One that is too small makes
+        // this set share families with an earlier practice set, which may be
+        // read anyway; one that is too large skips unused families or leaves
+        // too few for this set. `near-copies --pool` cleans this set against
+        // the private sets before anyone reads it.
+        // A report that tried no family fits wherever it stands, so it could
+        // be given twice, or in place of a set that did try families.
+        if practice && report.tried == 0 {
+            return Err(unfit("tried no families"));
+        }
         if out.is_some()
             && !practice
             && !(report.full
@@ -374,22 +387,45 @@ fn outside(out: &Path, private: &Path) -> Result<(), String> {
             out.display()
         ));
     }
+    apart(parent(out), private)
+}
+
+/// The directory that `out` is created in.
+fn parent(out: &Path) -> &Path {
     match out.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => apart(parent, private),
-        _ => apart(Path::new("."), private),
+        Some(parent) if !parent.as_os_str().is_empty() => parent,
+        _ => Path::new("."),
     }
+}
+
+/// Stops when the new set `out` or the scratch directory `temp` would lie in
+/// one of the earlier practice sets `after`. A driver may read those already,
+/// and the new set may be read only once `near-copies --pool` has cleaned it.
+fn clear_of(out: &Path, temp: &Path, after: &[PathBuf]) -> Result<(), String> {
+    for earlier in after {
+        for dir in [parent(out), temp] {
+            within(dir, earlier, "an earlier practice set")?;
+        }
+    }
+    Ok(())
 }
 
 /// Stops when the directory `dir`, as it is on disk, is the private directory
 /// or lies in it.
 fn apart(dir: &Path, private: &Path) -> Result<(), String> {
+    within(dir, private, "the private directory")
+}
+
+/// Stops when the directory `dir`, as it is on disk, is `other` or lies in
+/// it; `what` names `other`.
+fn within(dir: &Path, other: &Path, what: &str) -> Result<(), String> {
     let real = |path: &Path| {
         path.canonicalize()
             .map_err(|err| format!("cannot resolve {}: {err}", path.display()))
     };
-    if real(dir)?.starts_with(real(private)?) {
+    if real(dir)?.starts_with(real(other)?) {
         return Err(format!(
-            "{} lies in the private directory; nothing was written",
+            "{} lies in {what}; nothing was written",
             dir.display()
         ));
     }
@@ -409,30 +445,40 @@ struct Earlier {
     sources: Vec<(String, String)>,
 }
 
-/// Stops unless the report at `path` is a plain file of its own: through a
+/// The report at `path`, which must be a plain file of its own: through a
 /// link an earlier practice set's report could be one of the private
-/// directory.
-fn plain_file(path: &Path) -> Result<(), String> {
+/// directory. What is checked is the file that was opened and what is read
+/// is that file, so that the path cannot be changed to a link in between;
+/// the path must still name the opened file after the open.
+fn read_plain(path: &Path) -> Result<String, String> {
+    use std::io::Read;
     use std::os::unix::fs::MetadataExt;
-    let metadata = path
-        .symlink_metadata()
-        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
-    if !metadata.file_type().is_file() || metadata.nlink() != 1 {
+    let unread = |err: std::io::Error| format!("cannot read {}: {err}", path.display());
+    let mut file = std::fs::File::open(path).map_err(unread)?;
+    let opened = file.metadata().map_err(unread)?;
+    let named = path.symlink_metadata().map_err(unread)?;
+    if !opened.file_type().is_file()
+        || opened.nlink() != 1
+        || !named.file_type().is_file()
+        || (named.dev(), named.ino()) != (opened.dev(), opened.ino())
+    {
         return Err(format!(
             "{} is no plain file of its own; nothing was written",
             path.display()
         ));
     }
-    Ok(())
+    let mut text = String::new();
+    file.read_to_string(&mut text).map_err(unread)?;
+    Ok(text)
 }
 
-/// The set `earlier`, from its report at `path`, taken from an archive of
-/// `families` families. A later set starts where it stopped, which is the
-/// same place only in the same archive.
-fn earlier_set(path: &Path, earlier: Set, families: usize) -> Result<Earlier, String> {
+/// The set `earlier`, from its report `text` at `path`, taken from an
+/// archive of `families` families. A later set starts where it stopped,
+/// which is the same place only in the same archive.
+fn earlier_set(path: &Path, text: &str, earlier: Set, families: usize) -> Result<Earlier, String> {
     let wrong = |what: &str| format!("{} {what}", path.display());
     let report: serde_json::Value =
-        serde_json::from_str(&read(path)?).map_err(|err| wrong(&format!("is no JSON: {err}")))?;
+        serde_json::from_str(text).map_err(|err| wrong(&format!("is no JSON: {err}")))?;
     if report["families"] != families {
         return Err(wrong(&format!(
             "counts other families than this archive has; the {} set is from another one",
@@ -1350,6 +1396,45 @@ mod tests {
             std::fs::remove_dir_all(&linked).unwrap();
         }
 
+        // One that tried no family fits wherever it stands, also twice.
+        with(&|report| {
+            report["families_tried"] = 0.into();
+            report["programs"] = serde_json::json!([]);
+        });
+        refused(after(&[&first]), "tried no families");
+        refused(after(&[&first, &first]), "tried no families");
+
+        // Not into an earlier practice set, which a driver may read already,
+        // by its path, through `..` or through a link.
+        with(&|_| {});
+        let link = scratch.join("link");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        for out in [
+            first.join("second"),
+            first.join("../first/second"),
+            link.join("second"),
+        ] {
+            let err = sample(&tree, &private, after(&[&first]), Some(&out)).unwrap_err();
+            assert!(err.contains("lies in an earlier practice set"), "{err}");
+            assert!(!out.exists());
+        }
+        // Nor the scratch directory.
+        let temp = first.join("tmp");
+        std::fs::create_dir(&temp).unwrap();
+        for temp in [&temp, &link.join("tmp"), &first] {
+            let err = clear_of(&out, temp, after(&[&first]).after).unwrap_err();
+            assert!(err.contains("lies in an earlier practice set"), "{err}");
+        }
+        assert!(clear_of(&out, &scratch, after(&[&first]).after).is_ok());
+        std::fs::remove_dir(&temp).unwrap();
+
+        // A cleaned report that has no program left still says where it
+        // stopped.
+        with(&|report| report["programs"] = serde_json::json!([]));
+        sample(&tree, &private, after(&[&first]), Some(&out)).unwrap();
+        assert_eq!(listed(&out, PRACTICE.report), order[7..10]);
+        std::fs::remove_dir_all(&out).unwrap();
+
         // It need not list its last family, also where its size says that it
         // holds every program it took.
         with(&|report| report["size"] = 2.into());
@@ -1373,8 +1458,32 @@ mod tests {
             "c p --practice o --after",
             "c p --practice o --after --b",
             "c p --practice o a",
+            "c p --practice o --after ",
+            "c p --practice o --after a --after ",
+            "c p --practice  --after a",
+            "c p --practice ",
         ] {
             assert!(parsed(wrong).is_none(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn an_earlier_report_is_read_only_as_a_plain_file_of_its_own() {
+        let scratch = eval::Scratch::new("codenet-plain-test").unwrap();
+        let (plain, linked, hard) = (
+            scratch.join("plain"),
+            scratch.join("linked"),
+            scratch.join("hard"),
+        );
+        write(&plain, "{}\n").unwrap();
+        assert_eq!(read_plain(&plain).unwrap(), "{}\n");
+        std::os::unix::fs::symlink(&plain, &linked).unwrap();
+        let err = read_plain(&linked).unwrap_err();
+        assert!(err.contains("no plain file of its own"), "{err}");
+        std::fs::hard_link(&plain, &hard).unwrap();
+        for path in [&plain, &hard] {
+            let err = read_plain(path).unwrap_err();
+            assert!(err.contains("no plain file of its own"), "{err}");
         }
     }
 }

@@ -356,17 +356,22 @@ set, in the order the sets were built; the new set starts after the families
 that both private sets tried and then those that each earlier practice set
 tried. An `EARLIER_DIR` must lie outside the private directory and its
 report must be a plain file of its own, not a link, which could lead to a
-report of the private directory. The private sets' reports are checked as
-above. An earlier practice set's report has lost its near-copies of private
-programs, maybe the program of the last family it tried, so it is checked
-only for what it still says: it counts the archive's families, it starts
-where the set before it stopped, the families it tried fit into the archive,
-each program it lists is of one of those families, and the archive still
-puts the program's problem into that family. It need not hold its whole size
-or list its last family. That is enough: a wrong count there could only make
-the new set share families with a set that may be read anyway, and
-`near-copies --pool` cleans the new set against the private sets before
-anyone reads it.
+report of the private directory. `OUT_DIR` and the scratch directory must
+not lie in an `EARLIER_DIR`, which a driver may read already. The private
+sets' reports are checked as above. An earlier practice set's report has
+lost its near-copies of private programs, maybe the program of the last
+family it tried, so it is checked only for what it still says: it counts the
+archive's families, it starts where the set before it stopped, it tried at
+least one family, the families it tried fit into the archive, each program
+it lists is of one of those families, and the archive still puts the
+program's problem into that family. It need not hold its whole size or list
+its last family. When the reports are the tool's own and are given in the
+order the sets were built, the sets share no family. A wrong count there
+cannot reach a private set: one that is too small makes the new set share
+families with an earlier practice set, which may be read anyway, and one
+that is too large skips families that no set used, or leaves too few
+families for the new set, so that the tool stops. `near-copies --pool`
+cleans the new set against the private sets before anyone reads it.
 
 ## Practice pool
 
