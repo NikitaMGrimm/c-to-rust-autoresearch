@@ -154,15 +154,13 @@ fn parse(args: &[PathBuf]) -> Option<(&Path, &Path, Set, Option<&Path>)> {
 /// goes with its report to `out`, a directory of its own outside `private`.
 fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Result<(), String> {
     let size = set.size;
-    for dir in set.after {
-        apart(dir, private)?;
-    }
+    let after = resolved(set.after, private)?;
     if let Some(out) = out {
         outside(out, private)?;
         // The solutions are built and run in a scratch directory.
         let temp = std::env::temp_dir();
         apart(&temp, private)?;
-        clear_of(out, &temp, set.after)?;
+        clear_of(out, &temp, &after)?;
     }
     let seed = bench::mix(bench::seed(private)? ^ bench::fnv("codenet"));
     let families = families(codenet)?;
@@ -186,8 +184,7 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
         .follows
         .iter()
         .map(|earlier| (*earlier, private.join(earlier.report), false));
-    let practice_reports = set
-        .after
+    let practice_reports = after
         .iter()
         .map(|dir| (PRACTICE, dir.join(PRACTICE.report), true));
     let mut private_end = 0;
@@ -398,6 +395,23 @@ fn parent(out: &Path) -> &Path {
     }
 }
 
+/// The earlier practice sets' directories `after`, each resolved once and
+/// kept apart from `private`, so that what is checked is what is read. The
+/// tool relies on no other process replacing a directory on these paths
+/// while it runs, which holds during a seal opening, when nothing else runs.
+fn resolved(after: &[PathBuf], private: &Path) -> Result<Vec<PathBuf>, String> {
+    after
+        .iter()
+        .map(|dir| {
+            let real = dir
+                .canonicalize()
+                .map_err(|err| format!("cannot resolve {}: {err}", dir.display()))?;
+            apart(&real, private)?;
+            Ok(real)
+        })
+        .collect()
+}
+
 /// Stops when the new set `out` or the scratch directory `temp` would lie in
 /// one of the earlier practice sets `after`. A driver may read those already,
 /// and the new set may be read only once `near-copies --pool` has cleaned it.
@@ -449,11 +463,27 @@ struct Earlier {
 /// link an earlier practice set's report could be one of the private
 /// directory. What is checked is the file that was opened and what is read
 /// is that file, so that the path cannot be changed to a link in between;
-/// the path must still name the opened file after the open.
+/// the path must still name the opened file after the open. It is a regular
+/// file before the open as well, since opening a FIFO would wait for a
+/// writer.
 fn read_plain(path: &Path) -> Result<String, String> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
     let unread = |err: std::io::Error| format!("cannot read {}: {err}", path.display());
+    let refused = || {
+        format!(
+            "{} is no plain file of its own; nothing was written",
+            path.display()
+        )
+    };
+    if !path
+        .symlink_metadata()
+        .map_err(unread)?
+        .file_type()
+        .is_file()
+    {
+        return Err(refused());
+    }
     let mut file = std::fs::File::open(path).map_err(unread)?;
     let opened = file.metadata().map_err(unread)?;
     let named = path.symlink_metadata().map_err(unread)?;
@@ -462,10 +492,7 @@ fn read_plain(path: &Path) -> Result<String, String> {
         || !named.file_type().is_file()
         || (named.dev(), named.ino()) != (opened.dev(), opened.ino())
     {
-        return Err(format!(
-            "{} is no plain file of its own; nothing was written",
-            path.display()
-        ));
+        return Err(refused());
     }
     let mut text = String::new();
     file.read_to_string(&mut text).map_err(unread)?;
@@ -1485,5 +1512,47 @@ mod tests {
             let err = read_plain(path).unwrap_err();
             assert!(err.contains("no plain file of its own"), "{err}");
         }
+
+        // A FIFO is refused without waiting for a writer.
+        let fifo = scratch.join("fifo");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let (send, receive) = std::sync::mpsc::channel();
+        std::thread::spawn(move || send.send(read_plain(&fifo)));
+        let read = receive
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reading a FIFO waits for a writer");
+        let err = read.unwrap_err();
+        assert!(err.contains("no plain file of its own"), "{err}");
+    }
+
+    #[test]
+    fn an_earlier_directory_is_resolved_once() {
+        let scratch = eval::Scratch::new("codenet-resolved-test").unwrap();
+        let (private, first, other) = (
+            scratch.join("private"),
+            scratch.join("first"),
+            scratch.join("other"),
+        );
+        for (dir, text) in [(&first, "first\n"), (&other, "other\n")] {
+            std::fs::create_dir_all(dir).unwrap();
+            write(&dir.join(PRACTICE.report), text).unwrap();
+        }
+        std::fs::create_dir_all(&private).unwrap();
+        let link = scratch.join("link");
+        std::os::unix::fs::symlink(&first, &link).unwrap();
+        let after = resolved(std::slice::from_ref(&link), &private).unwrap();
+        // The link now leads elsewhere; what was resolved does not.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        let report = after[0].join(PRACTICE.report);
+        assert_eq!(read_plain(&report).unwrap(), "first\n");
+        // Resolved, it is checked against the private directory as well.
+        std::os::unix::fs::symlink(&private, scratch.join("hidden")).unwrap();
+        let err = resolved(&[scratch.join("hidden")], &private).unwrap_err();
+        assert!(err.contains("lies in the private directory"), "{err}");
     }
 }
