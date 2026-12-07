@@ -12,13 +12,16 @@
 //! With `--practice OUT_DIR` it samples a practice set from the families after
 //! those of both private sets and writes it outside the private directory:
 //! programs that a driver may read, to count what the transpiler refuses in
-//! programs of this source. Both private sets stay as they are.
+//! programs of this source. Both private sets stay as they are. With
+//! `--after EARLIER_DIR` it starts after the families that earlier practice
+//! sets tried as well, so that a second practice set shares no family with the
+//! first.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: codenet CODENET_DIR PRIVATE_DIR [--validation | --practice OUT_DIR]\n\
+const USAGE: &str = "usage: codenet CODENET_DIR PRIVATE_DIR [--validation | --practice OUT_DIR [--after EARLIER_DIR]...]\n\
      CODENET_DIR is an unpacked Project_CodeNet; keep it outside this repository.\n\
      Writes PRIVATE_DIR/transfer and PRIVATE_DIR/codenet.json. With --validation\n\
      it writes PRIVATE_DIR/validation-codenet and\n\
@@ -28,7 +31,10 @@ const USAGE: &str = "usage: codenet CODENET_DIR PRIVATE_DIR [--validation | --pr
      to OUT_DIR, which must not exist and must lie outside PRIVATE_DIR, from the\n\
      families after those that both private sets tried, and writes nothing to\n\
      PRIVATE_DIR. Nobody reads OUT_DIR before `near-copies PRIVATE_DIR --pool\n\
-     OUT_DIR` has deleted its near-copies of private programs.";
+     OUT_DIR` has deleted its near-copies of private programs. Each EARLIER_DIR\n\
+     holds an earlier practice set, given in the order they were built, which\n\
+     must lie outside PRIVATE_DIR; the practice set starts after the families\n\
+     that they tried as well.";
 
 /// One of the sets: its directory, the report of it and its number of
 /// programs. The private sets lie in the private directory with their reports
@@ -42,6 +48,9 @@ struct Set {
     /// The sets before it, in their order: it starts after the families that
     /// they tried.
     follows: &'static [Set],
+    /// The directories of earlier practice sets, in the order they were
+    /// built: a practice set starts after the families that they tried too.
+    after: &'static [PathBuf],
 }
 
 const TRANSFER: Set = Set {
@@ -49,18 +58,21 @@ const TRANSFER: Set = Set {
     report: "codenet.json",
     size: 200,
     follows: &[],
+    after: &[],
 };
 const VALIDATION: Set = Set {
     name: "validation-codenet",
     report: "validation-codenet.json",
     size: 300,
     follows: &[TRANSFER],
+    after: &[],
 };
 const PRACTICE: Set = Set {
     name: "codenet-practice",
     report: bench::PRACTICE_REPORT,
     size: 600,
     follows: &[TRANSFER, VALIDATION],
+    after: &[],
 };
 /// CodeNet's list of identical problems, a cluster per line.
 const CLUSTERS: &str = "derived/duplicates/identical_problem_clusters";
@@ -88,28 +100,9 @@ struct Program {
 
 fn main() -> ExitCode {
     let args: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    let flag = |arg: &PathBuf| arg.as_os_str().as_encoded_bytes().starts_with(b"-");
-    let (codenet, private, set, out) = match args.as_slice() {
-        [codenet, private] if !flag(codenet) && !flag(private) => {
-            (codenet, private, TRANSFER, None)
-        }
-        [codenet, private, last]
-            if !flag(codenet) && !flag(private) && last.as_os_str() == "--validation" =>
-        {
-            (codenet, private, VALIDATION, None)
-        }
-        [codenet, private, last, out]
-            if !flag(codenet)
-                && !flag(private)
-                && last.as_os_str() == "--practice"
-                && !flag(out) =>
-        {
-            (codenet, private, PRACTICE, Some(out.as_path()))
-        }
-        _ => {
-            eprintln!("{USAGE}");
-            return ExitCode::from(2);
-        }
+    let Some((codenet, private, set, out)) = parse(&args) else {
+        eprintln!("{USAGE}");
+        return ExitCode::from(2);
     };
     match sample(codenet, private, set, out) {
         Ok(()) => ExitCode::SUCCESS,
@@ -117,6 +110,41 @@ fn main() -> ExitCode {
             eprintln!("{err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+/// The archive, the private directory, the set and the directory of a
+/// practice set, or `None` for a usage error.
+fn parse(args: &[PathBuf]) -> Option<(&Path, &Path, Set, Option<&Path>)> {
+    let flag = |arg: &PathBuf| arg.as_os_str().as_encoded_bytes().starts_with(b"-");
+    match args {
+        [codenet, private] if !flag(codenet) && !flag(private) => {
+            Some((codenet, private, TRANSFER, None))
+        }
+        [codenet, private, last]
+            if !flag(codenet) && !flag(private) && last.as_os_str() == "--validation" =>
+        {
+            Some((codenet, private, VALIDATION, None))
+        }
+        [codenet, private, last, out, after @ ..]
+            if !flag(codenet)
+                && !flag(private)
+                && last.as_os_str() == "--practice"
+                && !flag(out)
+                && after.len() % 2 == 0
+                && after
+                    .chunks(2)
+                    .all(|pair| pair[0].as_os_str() == "--after" && !flag(&pair[1])) =>
+        {
+            // The set lasts as long as the run.
+            let after = after.chunks(2).map(|pair| pair[1].clone()).collect();
+            let set = Set {
+                after: Vec::leak(after),
+                ..PRACTICE
+            };
+            Some((codenet, private, set, Some(out.as_path())))
+        }
+        _ => None,
     }
 }
 
@@ -129,6 +157,9 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
         // The solutions are built and run in a scratch directory.
         apart(&std::env::temp_dir(), private)?;
     }
+    for dir in set.after {
+        apart(dir, private)?;
+    }
     let seed = bench::mix(bench::seed(private)? ^ bench::fnv("codenet"));
     let families = families(codenet)?;
     let mut order: Vec<&String> = families.keys().collect();
@@ -138,8 +169,8 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
     // give as numbers of families. That is the same place only in the same
     // order: the families of an earlier set's programs must all be among those
     // it tried, it must have started where the set before it stopped, and the
-    // last family it tried must be one of them, since a set of its full size
-    // stopped at its last program. The archive must also still put each of
+    // last family a private set tried must be one of them, since a set of its
+    // full size stopped at its last program. The archive must also still put each of
     // its programs' problems into the family the program is named after: a
     // problem that moved to a later family would be taken a second time.
     let mut skipped: usize = 0;
@@ -147,21 +178,39 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
         [] => BTreeMap::new(),
         _ => family_names(&read(&codenet.join(CLUSTERS))?)?,
     };
-    for earlier in set.follows {
-        let report = earlier_set(private, *earlier, families.len())?;
+    let private_reports = set
+        .follows
+        .iter()
+        .map(|earlier| (*earlier, private.join(earlier.report), false));
+    let practice_reports = set
+        .after
+        .iter()
+        .map(|dir| (PRACTICE, dir.join(PRACTICE.report), true));
+    let mut private_end = 0;
+    for (earlier, path, practice) in private_reports.chain(practice_reports) {
+        if practice {
+            plain_file(&path)?;
+        }
+        let report = earlier_set(&path, earlier, families.len())?;
         let unfit = |what: &str| {
             format!(
                 "{} {what}; the {} set is from another archive or seed",
-                private.join(earlier.report).display(),
+                path.display(),
                 earlier.name
             )
         };
-        // A set that may be read starts only after whole sets: a report that
-        // lost programs would end before the families of the programs it lost.
-        // Whole is the size the tool gives the set, with a family of its own
-        // for each program; what the report says its size is could be wrong
-        // with the rest.
+        // A set that may be read starts only after whole private sets: a
+        // report that lost programs would end before the families of the
+        // programs it lost. Whole is the size the tool gives the set, with a
+        // family of its own for each program; what the report says its size is
+        // could be wrong with the rest. An earlier practice set has lost its
+        // near-copies of private programs, maybe the one of its last family,
+        // so it is held only to what it still says. That is enough: a wrong
+        // count there could only make this set overlap one that may be read
+        // anyway, and `near-copies --pool` cleans this set against the private
+        // sets before anyone reads it.
         if out.is_some()
+            && !practice
             && !(report.full
                 && report.sources.len() == earlier.size
                 && report.families.len() == earlier.size)
@@ -181,7 +230,9 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
         let last = end.checked_sub(1).and_then(|at| order.get(at));
         if report.skipped != skipped
             || !report.families.iter().all(|f| tried.contains(f.as_str()))
-            || (report.full && !last.is_some_and(|last| report.families.contains(*last)))
+            || (!practice
+                && report.full
+                && !last.is_some_and(|last| report.families.contains(*last)))
         {
             return Err(unfit("does not fit the order of this archive's families"));
         }
@@ -195,6 +246,9 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
             ));
         }
         skipped = end;
+        if !practice {
+            private_end = end;
+        }
     }
 
     let scratch = eval::Scratch::new("codenet")?;
@@ -295,8 +349,14 @@ fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Resul
     if !set.follows.is_empty() {
         let names: Vec<&str> = set.follows.iter().map(|earlier| earlier.name).collect();
         println!(
-            "after the {skipped} families that {} tried, which hold all their programs",
+            "after the {private_end} families that {} tried, which hold all their programs",
             names.join(" and ")
+        );
+    }
+    if !set.after.is_empty() {
+        println!(
+            "and the {} families that the practice sets given with --after tried",
+            skipped - private_end
         );
     }
     println!("excluded: {excluded:?}");
@@ -349,14 +409,30 @@ struct Earlier {
     sources: Vec<(String, String)>,
 }
 
-/// The set `earlier` of `private`, taken from an archive of `families`
-/// families. A later set starts where it stopped, which is the same place
-/// only in the same archive.
-fn earlier_set(private: &Path, earlier: Set, families: usize) -> Result<Earlier, String> {
-    let path = private.join(earlier.report);
+/// Stops unless the report at `path` is a plain file of its own: through a
+/// link an earlier practice set's report could be one of the private
+/// directory.
+fn plain_file(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = path
+        .symlink_metadata()
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    if !metadata.file_type().is_file() || metadata.nlink() != 1 {
+        return Err(format!(
+            "{} is no plain file of its own; nothing was written",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The set `earlier`, from its report at `path`, taken from an archive of
+/// `families` families. A later set starts where it stopped, which is the
+/// same place only in the same archive.
+fn earlier_set(path: &Path, earlier: Set, families: usize) -> Result<Earlier, String> {
     let wrong = |what: &str| format!("{} {what}", path.display());
     let report: serde_json::Value =
-        serde_json::from_str(&read(&path)?).map_err(|err| wrong(&format!("is no JSON: {err}")))?;
+        serde_json::from_str(&read(path)?).map_err(|err| wrong(&format!("is no JSON: {err}")))?;
     if report["families"] != families {
         return Err(wrong(&format!(
             "counts other families than this archive has; the {} set is from another one",
@@ -1089,5 +1165,216 @@ mod tests {
         assert!(!out.exists());
         std::fs::write(&clusters, "p1,p2\n").unwrap();
         sample(&tree, &private, of(SMALL_PRACTICE, 3), Some(&out)).unwrap();
+    }
+
+    /// An archive of thirteen families with a program, both private sets and
+    /// a first practice set of three programs after them in `first`, with the
+    /// order of the families.
+    struct Built {
+        scratch: eval::Scratch,
+        tree: PathBuf,
+        private: PathBuf,
+        first: PathBuf,
+        order: Vec<String>,
+    }
+
+    fn built(name: &str) -> Built {
+        let scratch = eval::Scratch::new(name).unwrap();
+        let (tree, private) = (scratch.join("codenet"), scratch.join("private"));
+        let first = scratch.join("first");
+        codenet(&tree);
+        for name in [
+            "p5", "p6", "p7", "p8", "p11", "p12", "p13", "p14", "p15", "p16", "p17", "p18",
+        ] {
+            problem(&tree, name, true);
+        }
+        std::fs::create_dir_all(&private).unwrap();
+        std::fs::write(private.join("seed"), "8\n").unwrap();
+        sample(
+            &tree,
+            &private,
+            Set {
+                size: 13,
+                ..TRANSFER
+            },
+            None,
+        )
+        .unwrap();
+        let order = listed(&private, TRANSFER.report);
+        assert_eq!(order.len(), 13);
+        sample(&tree, &private, SMALL_TRANSFER, None).unwrap();
+        sample(&tree, &private, SMALL_VALIDATION, None).unwrap();
+        sample(&tree, &private, SMALL_PRACTICE, Some(&first)).unwrap();
+        assert_eq!(listed(&first, PRACTICE.report), order[4..7]);
+        Built {
+            scratch,
+            tree,
+            private,
+            first,
+            order,
+        }
+    }
+
+    /// A practice set that follows the practice sets in `dirs`.
+    fn after(dirs: &[&PathBuf]) -> Set {
+        let dirs = dirs.iter().map(|dir| dir.to_path_buf()).collect();
+        Set {
+            after: Vec::leak(dirs),
+            ..SMALL_PRACTICE
+        }
+    }
+
+    /// The report in `dir` as `near-copies --pool` leaves it when it deleted
+    /// the programs at `lost`.
+    fn scrubbed(dir: &Path, lost: &[usize]) {
+        let path = dir.join(PRACTICE.report);
+        let mut report: serde_json::Value = serde_json::from_str(&read(&path).unwrap()).unwrap();
+        let programs = report["programs"].as_array_mut().unwrap();
+        let taken = programs.len();
+        let mut at = 0;
+        programs.retain(|_| {
+            at += 1;
+            !lost.contains(&(at - 1))
+        });
+        report["taken"] = taken.into();
+        write(&path, &format!("{report:#}\n")).unwrap();
+    }
+
+    fn report_of(dir: &Path) -> serde_json::Value {
+        serde_json::from_str(&read(&dir.join(PRACTICE.report)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn a_later_practice_set_follows_the_earlier_ones_also_after_their_cleaning() {
+        let Built {
+            scratch,
+            tree,
+            private,
+            first,
+            order,
+        } = built("codenet-after-test");
+        let (second, third) = (scratch.join("second"), scratch.join("third"));
+
+        // After the first practice set's families, and so after the private
+        // sets' as well.
+        sample(&tree, &private, after(&[&first]), Some(&second)).unwrap();
+        let taken = listed(&second, PRACTICE.report);
+        assert_eq!(taken, order[7..10]);
+        for earlier in [
+            listed(&private, TRANSFER.report),
+            listed(&private, VALIDATION.report),
+            listed(&first, PRACTICE.report),
+        ] {
+            assert!(taken.iter().all(|name| !earlier.contains(name)));
+        }
+        assert_eq!(report_of(&second)["families_skipped"], 7);
+        let whole = files(&second);
+        std::fs::remove_dir_all(&second).unwrap();
+
+        // The same after the cleaning deleted the first set's first program
+        // and the one of the last family it tried.
+        scrubbed(&first, &[0, 2]);
+        assert_eq!(listed(&first, PRACTICE.report), order[5..6]);
+        sample(&tree, &private, after(&[&first]), Some(&second)).unwrap();
+        assert_eq!(files(&second), whole);
+
+        // Never into an earlier practice set.
+        let err = sample(&tree, &private, after(&[&first]), Some(&first)).unwrap_err();
+        assert!(err.contains("exists already"), "{err}");
+
+        // A third set follows both, in the order they were built.
+        scrubbed(&second, &[1]);
+        let err = sample(&tree, &private, after(&[&second, &first]), Some(&third)).unwrap_err();
+        assert!(err.contains("does not fit the order"), "{err}");
+        assert!(!third.exists());
+        sample(&tree, &private, after(&[&first, &second]), Some(&third)).unwrap();
+        assert_eq!(listed(&third, PRACTICE.report), order[10..13]);
+        assert_eq!(report_of(&third)["families_skipped"], 10);
+    }
+
+    #[test]
+    fn an_earlier_practice_set_that_does_not_fit_or_may_be_private_is_refused() {
+        let Built {
+            scratch,
+            tree,
+            private,
+            first,
+            order,
+        } = built("codenet-after-refused-test");
+        let out = scratch.join("second");
+        scrubbed(&first, &[2]);
+        let report = report_of(&first);
+        let refused = |after: Set, what: &str| {
+            let err = sample(&tree, &private, after, Some(&out)).unwrap_err();
+            assert!(err.contains(what), "{err}");
+            assert!(!out.exists());
+            err
+        };
+        let with = |change: &dyn Fn(&mut serde_json::Value)| {
+            let mut other = report.clone();
+            change(&mut other);
+            write(&first.join(PRACTICE.report), &format!("{other:#}\n")).unwrap();
+        };
+
+        // Not where the private sets stopped.
+        for skipped in [3, 5] {
+            with(&|report| report["families_skipped"] = skipped.into());
+            refused(after(&[&first]), "does not fit the order");
+        }
+        // A program of a family after those it tried, with its source.
+        let later = family_of(&order[7]).to_owned();
+        with(&|report| {
+            report["programs"][0]["name"] = format!("g1_cn_{later}").into();
+            report["programs"][0]["source"] = format!("{later}/s{later}").into();
+        });
+        refused(after(&[&first]), "does not fit the order");
+        // From another archive.
+        with(&|report| report["families"] = 14.into());
+        let err = refused(after(&[&first]), "counts other families");
+        assert!(err.contains(&first.display().to_string()), "{err}");
+        with(&|_| {});
+
+        // Not from the private directory, by its path or through a link.
+        let inside = private.join("first");
+        std::fs::create_dir(&inside).unwrap();
+        std::fs::copy(first.join(PRACTICE.report), inside.join(PRACTICE.report)).unwrap();
+        refused(after(&[&inside]), "lies in the private directory");
+        for link in [
+            |from: &Path, to: &Path| std::os::unix::fs::symlink(from, to),
+            |from: &Path, to: &Path| std::fs::hard_link(from, to),
+        ] {
+            let linked = scratch.join("linked");
+            std::fs::create_dir(&linked).unwrap();
+            link(&first.join(PRACTICE.report), &linked.join(PRACTICE.report)).unwrap();
+            refused(after(&[&linked]), "no plain file of its own");
+            std::fs::remove_dir_all(&linked).unwrap();
+        }
+
+        // It need not list its last family, also where its size says that it
+        // holds every program it took.
+        with(&|report| report["size"] = 2.into());
+        sample(&tree, &private, after(&[&first]), Some(&out)).unwrap();
+        assert_eq!(listed(&out, PRACTICE.report), order[7..10]);
+    }
+
+    #[test]
+    fn only_a_practice_set_follows_earlier_practice_sets() {
+        let args = |args: &str| -> Vec<PathBuf> { args.split(' ').map(PathBuf::from).collect() };
+        let parsed = |line: &str| parse(&args(line)).map(|(_, _, set, _)| set.after.to_vec());
+        assert_eq!(parsed("c p --practice o"), Some(Vec::new()));
+        assert_eq!(
+            parsed("c p --practice o --after a --after b"),
+            Some(vec![PathBuf::from("a"), PathBuf::from("b")])
+        );
+        for wrong in [
+            "c p --after a",
+            "c p --validation --after a",
+            "c p --after a --practice o",
+            "c p --practice o --after",
+            "c p --practice o --after --b",
+            "c p --practice o a",
+        ] {
+            assert!(parsed(wrong).is_none(), "{wrong}");
+        }
     }
 }

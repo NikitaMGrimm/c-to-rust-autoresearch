@@ -301,13 +301,13 @@ and a change is scored on it before its judging. It is no benchmark set. No
 gate evaluates it and it is not in this repository.
 
 ```sh
-cargo run -p bench --bin codenet -- CODENET_DIR PRIVATE_DIR --practice OUT_DIR
+cargo run -p bench --bin codenet -- CODENET_DIR PRIVATE_DIR --practice OUT_DIR [--after EARLIER_DIR]...
 cargo run -p bench --bin near-copies -- PRIVATE_DIR --pool OUT_DIR
 ```
 
 The first command takes the families after those that both private sets
 tried, in the same seeded order and by the same rule, so a family of the
-archive that the private sets were taken from is in one of the three sets at
+archive that the private sets were taken from is in one of the sets at
 most. That holds for the archive's list of identical problems as it was
 then: the tool sees that a private program's own problem has moved to
 another family, but not that another problem of its family has. It checks
@@ -323,9 +323,10 @@ it deletes anything when the report is a link, which could lead to a report
 of the private directory. Nobody reads `OUT_DIR` before it has ended
 without an error; after an error it is run again.
 
-The tool also stops when an earlier set's report does not hold the set's
-whole size with a family of its own for each program, counts more families than the archive has, or names a program after
-another family than the archive now puts its problem in.
+The tool also stops when an earlier set's report counts more families than
+the archive has or names a program after another family than the archive
+now puts its problem in, and when a private set's report does not hold the
+set's whole size with a family of its own for each program.
 
 600 programs came from the 639 families after the 519 of the private sets;
 40 of them nearly repeat a private program and were deleted, so the set
@@ -348,6 +349,24 @@ From this set on, a driver has read programs of the source of the second
 validation set and the transfer set. Their programs stay unseen; their
 source does not. A run's results on them are reported as before or after
 the practice set was read.
+
+A later practice set comes from the families after those of the earlier
+ones. Each `--after EARLIER_DIR` names the directory of an earlier practice
+set, in the order the sets were built; the new set starts after the families
+that both private sets tried and then those that each earlier practice set
+tried. An `EARLIER_DIR` must lie outside the private directory and its
+report must be a plain file of its own, not a link, which could lead to a
+report of the private directory. The private sets' reports are checked as
+above. An earlier practice set's report has lost its near-copies of private
+programs, maybe the program of the last family it tried, so it is checked
+only for what it still says: it counts the archive's families, it starts
+where the set before it stopped, the families it tried fit into the archive,
+each program it lists is of one of those families, and the archive still
+puts the program's problem into that family. It need not hold its whole size
+or list its last family. That is enough: a wrong count there could only make
+the new set share families with a set that may be read anyway, and
+`near-copies --pool` cleans the new set against the private sets before
+anyone reads it.
 
 ## Practice pool
 
