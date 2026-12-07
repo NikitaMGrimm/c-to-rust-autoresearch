@@ -152,6 +152,10 @@ fn parse(args: &[PathBuf]) -> Option<(&Path, &Path, Set, Option<&Path>)> {
 
 /// Samples `set`. A private set goes into `private`; one that may be read
 /// goes with its report to `out`, a directory of its own outside `private`.
+///
+/// The paths are checked first and used afterwards, so no other process may
+/// replace a directory or a report on them while the tool runs. Nothing
+/// here enforces that: run it while no agent, gate or replay runs.
 fn sample(codenet: &Path, private: &Path, set: Set, out: Option<&Path>) -> Result<(), String> {
     let size = set.size;
     let after = resolved(set.after, private)?;
@@ -396,9 +400,7 @@ fn parent(out: &Path) -> &Path {
 }
 
 /// The earlier practice sets' directories `after`, each resolved once and
-/// kept apart from `private`, so that what is checked is what is read. The
-/// tool relies on no other process replacing a directory on these paths
-/// while it runs, which holds during a seal opening, when nothing else runs.
+/// kept apart from `private`, so that what is checked is what is read.
 fn resolved(after: &[PathBuf], private: &Path) -> Result<Vec<PathBuf>, String> {
     after
         .iter()
